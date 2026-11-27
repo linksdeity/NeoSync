@@ -1,4 +1,4 @@
-﻿using NeoSync.Core.Ipc;
+using NeoSync.Core.Ipc;
 
 namespace NeoSync.App;
 
@@ -18,10 +18,12 @@ partial class MainForm
     private Button               btnDelete     = null!;
     private SlideToggleButton    btnQuickSync  = null!;
     private ToolStripMenuItem     mnuQuickSyncFolder = null!;
+    private ToolStripMenuItem     mnuVirtualNeo = null!;
+    private const string          BaseTitle     = "NeoSync (beta)";
     private Panel                statusStrip   = null!;
     private Label                lblStatus     = null!;
     private ToolTip               lblStatusTip  = null!;
-    private ThemeSwatchPanel     themeSwatches = null!;
+    private ThemePicker          themeSwatches = null!;
     private Panel                pnlUsageBar   = null!;
     private FlowLayoutPanel      pnlButtons    = null!;
     private TableLayoutPanel     tableLayout   = null!;
@@ -43,7 +45,7 @@ partial class MainForm
         components = new System.ComponentModel.Container();
         SuspendLayout();
 
-        Text          = "NeoSync (beta)";
+        Text          = BaseTitle;
         MinimumSize   = new Size(700, 620);
         Size          = new Size(760, 860);
         StartPosition = FormStartPosition.CenterScreen;
@@ -96,6 +98,13 @@ partial class MainForm
         mnuShowSystem = new ToolStripMenuItem("Show all applets") { CheckOnClick = true, Enabled = false };
         mnuShowSystem.CheckedChanged += (_, _) => { if (_applets.Count > 0) PopulateTree(_applets); };
         menuAdvanced.Items.Add(mnuShowSystem);
+        mnuVirtualNeo = new ToolStripMenuItem("Connect to Virtual Neo")
+        {
+            ToolTipText = "Edit files stored on this PC as if a Neo were plugged in and connected"
+        };
+        mnuVirtualNeo.Click += (_, _) => ConnectVirtualNeo();
+        menuAdvanced.Items.Add(mnuVirtualNeo);
+        menuAdvanced.Opening += (_, _) => mnuVirtualNeo.Enabled = _device is null && btnConnect.Enabled;
         menuAdvanced.Items.Add(new ToolStripSeparator());
         menuAdvanced.Items.Add("Repair NeoSync\u2026", null, (_, _) => new RepairNeoSyncForm().ShowDialog(this));
         menuAdvanced.Items.Add(new ToolStripSeparator());
@@ -116,14 +125,16 @@ partial class MainForm
             (_, _) => MessageBox.Show(this, $"NeoSync v{UpdateChecker.CurrentVersion}",
                 "NeoSync - About", MessageBoxButtons.OK, MessageBoxIcon.Information));
         menuAdvanced.Items.Add(new ToolStripSeparator());
-        menuAdvanced.Items.Add(new ToolStripLabel("Themes") { ForeColor = SystemColors.GrayText });
-        themeSwatches = new ThemeSwatchPanel();
+        themeSwatches = new ThemePicker { LabelOnTop = true };
         themeSwatches.ThemePicked += (theme) =>
         {
             ThemeSettings.SetTheme(theme);
             ApplyTheme(theme);
         };
-        menuAdvanced.Items.Add(new ToolStripControlHost(themeSwatches) { AutoSize = true, Margin = new Padding(0) });
+        menuAdvanced.Items.Add(new ToolStripControlHost(themeSwatches)
+        {
+            AutoSize = true, Margin = new Padding(8, 4, 8, 4), AccessibleName = "Theme"
+        });
         pnlButtons = new FlowLayoutPanel
         {
             // Dock=Top + AutoSize, not Dock=Fill - an AutoSize table row sizing a Dock=Fill
@@ -151,6 +162,8 @@ partial class MainForm
             ShowRootLines    = true,
             ShowPlusMinus    = true,
             ShowNodeToolTips = true,
+            // Owner-drawn labels keep classic selection colors and make room for file theme swatches.
+            DrawMode         = TreeViewDrawMode.OwnerDrawText,
             Font             = new Font("Segoe UI", 9f)
         };
 
@@ -178,6 +191,9 @@ partial class MainForm
         btnAdvanced.Click   += (_, _) => menuAdvanced.Show(btnAdvanced, 0, btnAdvanced.Height);
         treeFiles.AfterSelect += treeFiles_AfterSelect;
         treeFiles.NodeMouseDoubleClick += treeFiles_NodeMouseDoubleClick;
+        treeFiles.DrawNode  += treeFiles_DrawNode;
+        treeFiles.MouseDown += treeFiles_MouseDown;
+        treeFiles.MouseMove += treeFiles_MouseMove;
 
         Controls.Add(statusStrip);
         Controls.Add(tableLayout);

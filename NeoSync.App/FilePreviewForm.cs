@@ -1,40 +1,40 @@
-namespace NeoSync.App;
+﻿using System.Text;
 
-using System.Runtime.InteropServices;
+namespace NeoSync.App;
 
 /// <summary>Window showing a file's full decoded text - the tree only ever shows a short
 /// first-words preview, this is for seeing (and now editing) everything.</summary>
 internal sealed class FilePreviewForm : Form
 {
-    private const int EM_GETFIRSTVISIBLELINE = 0x00CE;
-    private const int EM_GETLINECOUNT        = 0x00BA;
-    private const int EM_LINESCROLL          = 0x00B6;
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-    private readonly TextBox _txtBody;
-    private readonly ThemedScrollBar _scrollBar;
-    private readonly System.Windows.Forms.Timer _scrollPollTimer;
+    private readonly PreviewEditor _editor;
     private readonly Button _btnSave;
     private readonly Label _lblStatus;
-    private Panel? _pnlBody;
-    private readonly Action<string, Action<bool>> _onSave;
-    private readonly uint _availableRam;
-    private FlowLayoutPanel _pnlToolbar = null!;
-    private FlowLayoutPanel _pnlButtons = null!;
+    private readonly ThemePicker _themePicker;
+    private readonly ToolTip _toolTip;
+    private readonly Action<string, Action<bool, uint?>> _onSave;
+    private uint? _fileSizeLimitBytes;
+    private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 3500 };
     private AppTheme _appTheme;
     private float _fontSize = 10f;
     private bool _isDirty;
+    private bool _isSaving;
+
+    /// <summary>Raised when the user picks a theme for this file in the editor.</summary>
+    public event Action<AppTheme>? ThemePicked;
     private bool _suppressTextChanged;
+    private bool _hasStatusMessage;
+    private bool _statusIsWarning;
+    private int _currentContentSizeBytes;
+    private int _wordCount;
     private string _originalText;
     private string _lastGoodText;
 
     public FilePreviewForm(string fileName, string text, AppTheme appTheme, Point ownerLocation,
-        uint availableRam, Action<string> onDownload, Action<string, Action<bool>> onSave)
+        uint? fileSizeLimitBytes, Action<string> onDownload,
+        Action<string, Action<bool, uint?>> onSave)
     {
         _appTheme = appTheme;
-        _availableRam = availableRam;
+        _fileSizeLimitBytes = fileSizeLimitBytes;
         _onSave = onSave;
 
         Text          = fileName;
@@ -50,183 +50,125 @@ internal sealed class FilePreviewForm : Form
         string normalizedText = text.Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
         _originalText = normalizedText;
         _lastGoodText = normalizedText;
+        MainForm.EncodeAlphaWordTextWithLength(normalizedText, out _currentContentSizeBytes);
+        _wordCount = CountWords(normalizedText);
 
-        _txtBody = new TextBox
+        _editor = new PreviewEditor
         {
-            Multiline    = true,
-            ReadOnly     = false,
-            ScrollBars   = ScrollBars.None,
-            WordWrap     = true,
-            AcceptsReturn = true,
-            Font         = new Font("Segoe UI", _fontSize),
-            Text         = normalizedText,
-            BorderStyle  = BorderStyle.None
+            Dock = DockStyle.Fill,
+            EditorFontSizePoints = _fontSize,
+            DocumentText = normalizedText
         };
-        // Wired after the initial Text assignment above, so loading the file doesn't itself
-        // count as an edit.
-        _txtBody.TextChanged += TxtBody_TextChanged;
-        // A TextBox with ScrollBars.None doesn't wheel-scroll on its own - drive it manually.
-        _txtBody.MouseWheel += (_, e) =>
-        {
-            if (!_txtBody.IsHandleCreated) return;
-            int dy = -(e.Delta / 120) * 3; // 3 lines per notch, matching the usual OS default
-            SendMessage(_txtBody.Handle, EM_LINESCROLL, 0, dy);
-            if (e is HandledMouseEventArgs hme) hme.Handled = true;
-        };
+        _editor.DocumentTextChanged += TxtBody_TextChanged;
 
-        // Native scrollbars can't be recolored to match a theme - this draws our own instead,
-        // driven by polling EM_GETFIRSTVISIBLELINE/EM_GETLINECOUNT (cheap integer reads, unlike
-        // the per-line pixel/wrap math that caused problems for the line-numbering feature).
-        _scrollBar = new ThemedScrollBar();
-        _scrollBar.LineScrollRequested += delta =>
-        {
-            if (_txtBody.IsHandleCreated) SendMessage(_txtBody.Handle, EM_LINESCROLL, 0, delta);
-        };
-        _scrollPollTimer = new System.Windows.Forms.Timer { Interval = 50 };
-        _scrollPollTimer.Tick += (_, _) => RefreshScrollBar();
-        _scrollPollTimer.Start();
-
-        // One uniform size for every toolbar button, wide enough to fit "Download" (the
-        // longest label) so nothing looks mismatched next to the single-glyph buttons.
-        var buttonSize = new Size(110, 34);
+        var actionButtonSize = new Size(104, 34);
+        var toolButtonSize = new Size(88, 34);
 
         _btnSave = new Button
         {
-            Text = "Save", AutoSize = false, Size = buttonSize, TextAlign = ContentAlignment.MiddleCenter,
+            Text = "Save", AutoSize = false, Size = actionButtonSize, TextAlign = ContentAlignment.MiddleCenter,
             Margin = new Padding(0, 0, 16, 0), Enabled = false
         };
         _btnSave.Click += (_, _) => DoSave();
 
         var btnDownload = new Button
         {
-            Text = "Download", AutoSize = false, Size = buttonSize,
+            Text = "Download", AutoSize = false, Size = actionButtonSize,
             TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 0, 16, 0)
         };
-        btnDownload.Click += (_, _) => onDownload(_txtBody.Text);
+        btnDownload.Click += (_, _) => onDownload(_editor.DocumentText);
 
         // "+"/"-" rather than arrows - this app already uses \u25b2/\u25bc-style arrows for the
         // Advanced dropdown and the slide-toggle control, where they mean something else entirely.
         var btnFontUp = new Button
         {
-            Text = "A+", AutoSize = false, Size = buttonSize, TextAlign = ContentAlignment.MiddleCenter,
+            Text = "A+", AutoSize = false, Size = new Size(42, 34), TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, 0, 2, 0)
         };
         var btnFontDown = new Button
         {
-            Text = "A-", AutoSize = false, Size = buttonSize, TextAlign = ContentAlignment.MiddleCenter,
+            Text = "A-", AutoSize = false, Size = new Size(42, 34), TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font("Segoe UI", 8f), Margin = new Padding(0, 0, 16, 0)
         };
         btnFontUp.Click   += (_, _) => ChangeFontSize(+1);
         btnFontDown.Click += (_, _) => ChangeFontSize(-1);
 
         var tip = new ToolTip();
+        _toolTip = tip;
 
-        // One small swatch button per AppTheme (same convention as the Advanced menu's theme
-        // picker, including "Dark Mode" as just another entry), pre-selected on whichever
-        // theme is currently active.
-        var pnlThemeSwatches = new FlowLayoutPanel
+        // Theme swatches act as the editor's color palette.
+        _themePicker = new ThemePicker { Margin = new Padding(0) };
+        _themePicker.ThemePicked += theme =>
         {
-            AutoSize = true, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0)
+            ApplyTheme(theme);
+            ThemePicked?.Invoke(theme);
         };
-        var swatchButtons = new List<Button>();
-        foreach (AppTheme theme in AppTheme.All)
-        {
-            var swatch = new Button
-            {
-                AutoSize    = false,
-                Size        = new Size(18, 34),
-                FlatStyle   = FlatStyle.Popup,
-                BackColor   = theme.Face ?? SystemColors.Control,
-                Margin      = new Padding(0, 0, 2, 0)
-            };
-            tip.SetToolTip(swatch, theme.Name);
-            swatch.Click += (_, _) =>
-            {
-                SelectSwatch(swatchButtons, swatch);
-                ApplyTheme(theme);
-            };
-            swatchButtons.Add(swatch);
-            pnlThemeSwatches.Controls.Add(swatch);
-        }
-        SelectSwatch(swatchButtons, swatchButtons[Array.IndexOf(AppTheme.All, _appTheme)]);
 
         var pnlToolbar = new FlowLayoutPanel
         {
-            Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Padding = new Padding(8)
+            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true, Padding = new Padding(8, 8, 8, 4)
         };
-        pnlToolbar.Controls.AddRange([_btnSave, btnDownload, btnFontUp, btnFontDown, pnlThemeSwatches]);
+        pnlToolbar.Controls.AddRange([_btnSave, btnDownload, btnFontUp, btnFontDown]);
+
+        CheckBox CreateOption(string text, bool initialState, string description, Action<bool> onChanged)
+        {
+            var button = new CheckBox
+            {
+                Text = text, Appearance = Appearance.Button, AutoSize = false, Size = toolButtonSize,
+                TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(0, 0, 2, 0),
+                Checked = initialState, AccessibleName = description
+            };
+            tip.SetToolTip(button, description);
+            button.CheckedChanged += (_, _) => onChanged(button.Checked);
+            return button;
+        }
+
+        pnlToolbar.Controls.AddRange([
+            CreateOption("Spelling", true, "Toggle spell checking", value => _editor.SpellCheckEnabled = value),
+            CreateOption("Lines", false, "Toggle line numbers", value => _editor.ShowLineNumbers = value),
+            CreateOption("Stripes", false, "Toggle zebra striping", value => _editor.ShowStripes = value)
+        ]);
+
+        var pnlPalette = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false, Padding = new Padding(8, 4, 8, 4)
+        };
+        pnlPalette.Controls.Add(_themePicker);
 
         _lblStatus = new Label
         {
-            AutoSize = true, Anchor = AnchorStyles.Left,
-            Margin = new Padding(0), TextAlign = ContentAlignment.MiddleLeft
+            Dock = DockStyle.Fill, Padding = new Padding(8, 0, 8, 0),
+            TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
         };
-        var pnlButtons = new FlowLayoutPanel
+        var pnlStatus = new Panel
         {
-            FlowDirection = FlowDirection.RightToLeft,
-            Dock          = DockStyle.Bottom,
-            AutoSize      = true,
-            Padding       = new Padding(8, 4, 8, 4)
+            Dock = DockStyle.Bottom, Height = 28
         };
-        pnlButtons.Controls.Add(_lblStatus);
+        pnlStatus.Controls.Add(_lblStatus);
 
         var pnlBody = new Panel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.Fixed3D };
-        pnlBody.Controls.Add(_txtBody);
-        pnlBody.Controls.Add(_scrollBar);
-        pnlBody.Resize += (_, _) => RepositionBody(pnlBody);
-        _pnlBody = pnlBody;
+        pnlBody.Controls.Add(_editor);
 
         Controls.Add(pnlBody);
         Controls.Add(pnlToolbar);
-        Controls.Add(pnlButtons);
+        Controls.Add(pnlPalette);
+        Controls.Add(pnlStatus);
 
+        _statusTimer.Tick += (_, _) => ShowStatus(string.Empty, isWarning: false);
+        FormClosed += (_, _) => _statusTimer.Dispose();
         FormClosing += FilePreviewForm_FormClosing;
-        FormClosed  += (_, _) => _scrollPollTimer.Dispose();
-        // The first focused control on a shown form gets its text auto-selected by default -
-        // not wanted here, so explicitly clear it once the window is actually visible.
-        // Also re-run layout here: the constructor-time RepositionBody call above used
-        // pnlBody's pre-show (not-yet-final) size, so a long file could need the scrollbar
-        // without it actually getting laid out until some later resize happened to trigger it.
+        Activated += (_, _) => RefreshChromeAfterActivation();
+        Deactivate += (_, _) => RefreshChromeAfterActivation();
         Shown += (_, _) =>
         {
-            _txtBody.SelectionStart = 0; _txtBody.SelectionLength = 0;
-            RefreshScrollBar();
-            RepositionBody(pnlBody);
+            _editor.SelectionStart = 0;
+            _editor.SelectionLength = 0;
+            UpdateCounter();
         };
 
         ApplyTheme(_appTheme);
-        _pnlToolbar = pnlToolbar;
-        _pnlButtons = pnlButtons;
-        RepositionBody(pnlBody);
-    }
-
-    private void RepositionBody(Panel pnlBody)
-    {
-        int scrollBarWidth = _scrollBar.Visible ? 16 : 0;
-        int bodyWidth = Math.Max(pnlBody.ClientSize.Width - scrollBarWidth, 1);
-        _txtBody.SetBounds(0, 0, bodyWidth, pnlBody.ClientSize.Height);
-        _scrollBar.SetBounds(bodyWidth, 0, scrollBarWidth, pnlBody.ClientSize.Height);
-    }
-
-    /// <summary>Polled rather than event-driven - plain TextBox has no public scroll
-    /// notification - but cheap: just two integer SendMessage reads, not the fragile
-    /// per-line pixel/wrap math the line-numbering feature needed.</summary>
-    private void RefreshScrollBar()
-    {
-        if (!_txtBody.IsHandleCreated) return;
-
-        int firstVisibleLine = (int)SendMessage(_txtBody.Handle, EM_GETFIRSTVISIBLELINE, 0, 0);
-        int lineCount = (int)SendMessage(_txtBody.Handle, EM_GETLINECOUNT, 0, 0);
-        int visibleCapacity = Math.Max(_txtBody.ClientSize.Height / Math.Max(_txtBody.Font.Height, 1), 1);
-
-        bool needed = lineCount > visibleCapacity;
-        if (needed != _scrollBar.Visible)
-        {
-            _scrollBar.Visible = needed;
-            if (_pnlBody is not null) RepositionBody(_pnlBody);
-        }
-
-        _scrollBar.UpdateState(firstVisibleLine, lineCount, visibleCapacity);
     }
 
     private void FilePreviewForm_FormClosing(object? sender, FormClosingEventArgs e)
@@ -246,218 +188,209 @@ internal sealed class FilePreviewForm : Form
     {
         if (_suppressTextChanged) return;
 
-        string text = _txtBody.Text;
-        string filtered = new(text.Where(NeoCharacterSet.IsSupported).ToArray());
+        string text = _editor.DocumentText;
+        string filtered = FilterAndMeasure(text, out int contentBytes, out int wordCount);
         bool hadIllegalChars = filtered.Length != text.Length;
 
-        byte[] encoded = MainForm.EncodeAlphaWordText(filtered);
-        if (_availableRam > 0 && encoded.Length + 1024 > _availableRam)
+        bool exceedsLimit = _fileSizeLimitBytes is uint limit &&
+            Math.Max(contentBytes, MainForm.AlphaWordMinimumFileBytes) > limit;
+        if (exceedsLimit && contentBytes > _currentContentSizeBytes)
         {
-            ShowStatus("File is full - no more text can be added.", isWarning: true);
+            ShowStatus("Not enough space for this edit.", isWarning: true, temporary: true);
             SetTextPreservingCursor(_lastGoodText);
             return;
         }
 
-        if (hadIllegalChars)
-        {
-            ShowStatus("Removed character(s) the Neo can't display.", isWarning: true);
-            SetTextPreservingCursor(filtered);
-        }
-        else
-        {
-            ShowStatus(string.Empty, isWarning: false);
-        }
-
+        _currentContentSizeBytes = contentBytes;
+        _wordCount = wordCount;
         _lastGoodText = filtered;
         _isDirty = filtered != _originalText;
-        _btnSave.Enabled = _isDirty;
+        _btnSave.Enabled = _isDirty && !_isSaving;
+
+        if (hadIllegalChars)
+        {
+            SetTextPreservingCursor(filtered);
+            ShowStatus("Removed character(s) the Neo can't display.", isWarning: true, temporary: true);
+        }
+        else if (exceedsLimit)
+            ShowStatus("Reduce this file before saving; it exceeds the current save limit.", isWarning: true, temporary: true);
+        else if (!_isSaving)
+            ShowStatus(string.Empty, isWarning: false);
+    }
+
+    private static string FilterAndMeasure(string text, out int contentBytes, out int wordCount)
+    {
+        StringBuilder? filtered = null;
+        contentBytes = 0;
+        wordCount = 0;
+        bool inWord = false;
+        char previous = '\0';
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (!NeoCharacterSet.TryEncode(c, out _, out bool escape))
+            {
+                if (filtered is null)
+                {
+                    filtered = new StringBuilder(text.Length);
+                    filtered.Append(text, 0, i);
+                }
+                continue;
+            }
+
+            filtered?.Append(c);
+            // CRLF becomes one Neo paragraph byte.
+            if (c != '\n' || previous != '\r') contentBytes += escape ? 3 : 1;
+            if (char.IsWhiteSpace(c)) inWord = false;
+            else if (!inWord) { wordCount++; inWord = true; }
+            previous = c;
+        }
+        return filtered?.ToString() ?? text;
+    }
+
+    private static int CountWords(string text)
+    {
+        int count = 0;
+        bool inWord = false;
+        foreach (char c in text)
+        {
+            if (char.IsWhiteSpace(c)) inWord = false;
+            else if (!inWord) { count++; inWord = true; }
+        }
+        return count;
     }
 
     private void SetTextPreservingCursor(string newText)
     {
-        int cursor = Math.Min(_txtBody.SelectionStart, newText.Length);
+        int cursor = Math.Min(_editor.SelectionStart, newText.Length);
         _suppressTextChanged = true;
-        _txtBody.Text = newText;
-        _txtBody.SelectionStart = cursor;
-        _txtBody.SelectionLength = 0;
+        _editor.DocumentText = newText;
+        _editor.SelectionStart = cursor;
+        _editor.SelectionLength = 0;
         _suppressTextChanged = false;
     }
 
     private void DoSave()
     {
+        if (_isSaving) return;
+        _isSaving = true;
         _btnSave.Enabled = false;
         ShowStatus("Saving\u2026", isWarning: false);
-        _onSave(_txtBody.Text, success =>
+        string savedText = _editor.DocumentText;
+        _onSave(savedText, (success, fileSizeLimit) =>
         {
+            if (IsDisposed) return;
+            _isSaving = false;
+            _fileSizeLimitBytes = fileSizeLimit;
             if (success)
             {
-                _originalText = _lastGoodText; // this is now the clean baseline, not the pre-save text
-                _isDirty = false;
-                ShowStatus("Saved.", isWarning: false);
+                _originalText = savedText;
+                _isDirty = _editor.DocumentText != _originalText;
+                _btnSave.Enabled = _isDirty;
+                ShowStatus("Saved.", isWarning: false, temporary: true);
             }
             else
             {
-                _btnSave.Enabled = true;
-                ShowStatus("Save failed.", isWarning: true);
+                _btnSave.Enabled = _isDirty;
+                ShowStatus("Save failed.", isWarning: true, temporary: true);
             }
         });
     }
 
-    private void ShowStatus(string message, bool isWarning)
+    /// <summary>Free RAM is shared by every file, so another window's save changes this file's limit.</summary>
+    public void UpdateFileSizeLimit(uint? fileSizeLimit)
     {
-        _lblStatus.ForeColor = isWarning ? Color.Firebrick : (_appTheme.Text ?? SystemColors.ControlText);
+        if (_isSaving) return; // the save's own completion sets the limit
+        _fileSizeLimitBytes = fileSizeLimit;
+        if (!_hasStatusMessage) UpdateCounter();
+    }
+
+    private void ShowStatus(string message, bool isWarning, bool temporary = false)
+    {
+        _statusTimer.Stop();
+        if (string.IsNullOrEmpty(message))
+        {
+            _hasStatusMessage = false;
+            _statusIsWarning = false;
+            _lblStatus.ForeColor = StatusTextColor;
+            UpdateCounter();
+            return;
+        }
+
+        _hasStatusMessage = true;
+        _statusIsWarning = isWarning;
+        _lblStatus.ForeColor = SystemInformation.HighContrast
+            ? SystemColors.WindowText
+            : isWarning ? Color.Firebrick : StatusTextColor;
         _lblStatus.Text = message;
+        if (temporary) _statusTimer.Start();
+    }
+
+    private void UpdateCounter()
+    {
+        string storage;
+        if (_fileSizeLimitBytes is not uint limit)
+            storage = "File limit unavailable";
+        else if (limit < MainForm.AlphaWordMinimumFileBytes)
+            storage = "No space to save this file";
+        else
+        {
+            double percent = Math.Floor(_currentContentSizeBytes * 10000.0 / limit) / 100;
+            long remaining = Math.Max(0, (long)limit - _currentContentSizeBytes);
+            storage = $"{percent:0.00}% of file limit  |  {remaining:N0} B left";
+        }
+        _lblStatus.Text = $"{_wordCount:N0} words  |  {storage}";
     }
 
     private void ChangeFontSize(int delta)
     {
         _fontSize = Math.Clamp(_fontSize + delta, 7f, 28f);
-        _txtBody.Font = new Font(_txtBody.Font.FontFamily, _fontSize);
+        _editor.EditorFontSizePoints = _fontSize;
     }
 
-    /// <summary>Marks one swatch as selected (thicker black border) and resets the rest.</summary>
-    private static void SelectSwatch(List<Button> swatches, Button selected)
-    {
-        foreach (Button swatch in swatches)
-        {
-            bool isSelected = swatch == selected;
-            swatch.FlatAppearance.BorderSize  = isSelected ? 2 : 1;
-            swatch.FlatAppearance.BorderColor = isSelected ? Color.Black : SystemColors.ControlDark;
-        }
-    }
-
-    private void ApplyTheme(AppTheme theme)
+    /// <summary>Called by the main window when the file's theme, or the main theme it follows, changes.</summary>
+    public void ApplyTheme(AppTheme theme)
     {
         _appTheme = theme;
+        ThemeManager.Apply(this, theme, excludedControls: [_editor]);
+        ThemeManager.ApplyToolTip(_toolTip, theme);
         // "Default" has no override colors, so fall back to system colors.
-        (Color back, Color fore) = theme.Face.HasValue
-            ? (theme.Face.Value, theme.Text ?? SystemColors.WindowText)
-            : (SystemColors.Window, SystemColors.WindowText);
-        _txtBody.BackColor = back;
-        _txtBody.ForeColor = fore;
-
-        Color track = theme.Hilight ?? SystemColors.ControlLight;
-        Color thumb = theme.Accent ?? theme.Shadow ?? SystemColors.ControlDark;
-        _scrollBar.SetColors(track, thumb);
+        bool highContrast = SystemInformation.HighContrast;
+        ClassicPalette? palette = highContrast ? null : theme.Palette;
+        _editor.SetRoleColors(palette is null ? null : new EditorRoleColors(
+            palette.Hilight, palette.GrayText, palette.ButtonShadow, palette.ButtonHilight,
+            palette.InfoWindow, palette.InfoText, palette.ButtonDkShadow));
+        _editor.ApplyTheme(
+            palette?.Window ?? SystemColors.Window,
+            palette?.WindowText ?? SystemColors.WindowText,
+            palette?.Scrollbar ?? SystemColors.ControlLight,
+            palette?.ScrollThumb ?? SystemColors.ControlDark);
+        _lblStatus.ForeColor = highContrast
+            ? SystemColors.WindowText
+            : _statusIsWarning ? Color.Firebrick : (palette?.ButtonText ?? SystemColors.ControlText);
+        if (!_hasStatusMessage) UpdateCounter();
+        FormChromeTheme.Apply(this, theme);
     }
 
-    /// <summary>Custom-painted vertical scrollbar for _txtBody - a native TextBox's scrollbar
-    /// can't be recolored to match a theme at all, so this replaces it entirely. Only tracks
-    /// proportional position (first visible line / total lines), not exact per-row alignment,
-    /// which keeps it far simpler and more reliable than the line-numbering feature's attempts
-    /// to map logical lines to wrapped visual rows.</summary>
-    private sealed class ThemedScrollBar : Control
+    private Color StatusTextColor => _appTheme.Palette?.ButtonText ?? SystemColors.ControlText;
+
+    // Activation events fire before Windows finishes switching the active window.
+    private void RefreshChromeAfterActivation()
     {
-        public event Action<int>? LineScrollRequested;
-
-        private int _firstVisibleLine;
-        private int _lineCount = 1;
-        private int _visibleCapacity = 1;
-        private Color _trackColor = SystemColors.Control;
-        private Color _thumbColor = SystemColors.ControlDark;
-        private Rectangle _thumbRect;
-        private bool _dragging;
-        private int _dragOffsetY;
-        private int _lastDragMoveTick;
-
-        public ThemedScrollBar()
-        {
-            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
-                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        }
-
-        public void SetColors(Color track, Color thumb)
-        {
-            _trackColor = track;
-            _thumbColor = thumb;
-            Invalidate();
-        }
-
-        public void UpdateState(int firstVisibleLine, int lineCount, int visibleCapacity)
-        {
-            _firstVisibleLine = firstVisibleLine;
-            _lineCount = Math.Max(lineCount, 1);
-            _visibleCapacity = Math.Max(visibleCapacity, 1);
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            using (var trackBrush = new SolidBrush(_trackColor))
-                e.Graphics.FillRectangle(trackBrush, ClientRectangle);
-
-            _thumbRect = ComputeThumbRect();
-            using var thumbBrush = new SolidBrush(_thumbColor);
-            e.Graphics.FillRectangle(thumbBrush, _thumbRect);
-        }
-
-        private Rectangle ComputeThumbRect()
-        {
-            if (_lineCount <= _visibleCapacity) return new Rectangle(1, 0, Math.Max(Width - 2, 1), Height);
-
-            const int minThumbHeight = 24;
-            int thumbHeight = Math.Max(minThumbHeight, (int)((double)_visibleCapacity / _lineCount * Height));
-            int maxScrollLine = Math.Max(_lineCount - _visibleCapacity, 1);
-            int availableTravel = Math.Max(Height - thumbHeight, 0);
-            int thumbY = Math.Clamp((int)((double)_firstVisibleLine / maxScrollLine * availableTravel), 0, availableTravel);
-            return new Rectangle(1, thumbY, Math.Max(Width - 2, 1), thumbHeight);
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (_thumbRect.Contains(e.Location))
-            {
-                _dragging = true;
-                _dragOffsetY = e.Y - _thumbRect.Y;
-            }
-            else if (_lineCount > _visibleCapacity)
-            {
-                int page = Math.Max(_visibleCapacity - 1, 1);
-                LineScrollRequested?.Invoke(e.Y < _thumbRect.Y ? -page : page);
-            }
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            if (!_dragging || _lineCount <= _visibleCapacity) return;
-
-            // Cap at ~60Hz - a fast drag on a large document can otherwise fire MouseMove
-            // faster than a synchronous scroll+repaint of the textbox can keep up with,
-            // which is what shows up as the thumb/text lagging behind the cursor.
-            int now = Environment.TickCount;
-            if (now - _lastDragMoveTick < 16) return;
-            _lastDragMoveTick = now;
-
-            ApplyDragPosition(e.Y);
-        }
-
-        private void ApplyDragPosition(int mouseY)
-        {
-            int availableTravel = Math.Max(Height - _thumbRect.Height, 1);
-            int newThumbY = Math.Clamp(mouseY - _dragOffsetY, 0, availableTravel);
-            int maxScrollLine = Math.Max(_lineCount - _visibleCapacity, 1);
-            int targetLine = Math.Clamp((int)Math.Round((double)newThumbY / availableTravel * maxScrollLine), 0, maxScrollLine);
-
-            int delta = targetLine - _firstVisibleLine;
-            if (delta == 0) return;
-
-            LineScrollRequested?.Invoke(delta);
-            // Update optimistically rather than waiting for the next poll (up to 50ms away) -
-            // without this, rapid MouseMove events during a drag all compute their delta
-            // against the same stale position, compounding into wild overshoot.
-            _firstVisibleLine = targetLine;
-            Invalidate();
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            // Snap to the exact release position - the 60Hz throttle above may have skipped
-            // the last move or two right before the button came up.
-            if (_dragging && _lineCount > _visibleCapacity) ApplyDragPosition(e.Y);
-            _dragging = false;
-        }
+        if (IsHandleCreated) BeginInvoke(() => FormChromeTheme.Apply(this, _appTheme));
     }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        FormChromeTheme.Apply(this, _appTheme);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg is 0x001A or 0x031A)
+            ApplyTheme(_appTheme);
+    }
+
 }

@@ -1,4 +1,4 @@
-using NeoSync.Core.Device;
+﻿using NeoSync.Core.Device;
 using NeoSync.Core.Ipc;
 using NeoSync.Core.Protocol;
 using NeoSync.Core.Usb;
@@ -10,14 +10,22 @@ namespace NeoSync.App;
 
 internal sealed partial class MainForm : Form
 {
-    private NeoDevice? _device;
+    private const uint NeoWriteReserveBytes = 1024;
+    private const int MaxFileReadBytes = 0xFFFFFF;
+    internal const int AlphaWordMinimumFileBytes = 512;
+    private INeoDevice? _device;
     private List<NeoApplet> _applets = [];
     private uint _usageUsedBytes;
     private uint _usageFreeBytes;
     private uint _flashFreeBytes;
     private bool _usageHasData;
     private AppTheme _currentTheme = AppTheme.Default;
-    private bool _previewLoading;
+    private readonly FileThemeSettings _fileThemes = new(FileThemeSettings.DefaultPath);
+    private readonly Dictionary<int, FileInfoSummary> _fileInfo = new();
+    private int? _fileSwatchColumnOffset;
+    // One preview window per file; the main window stays usable while they're open.
+    private readonly Dictionary<int, (FilePreviewForm Form, NeoApplet Applet)> _openPreviews = new();
+    private readonly HashSet<int> _previewsLoading = new();
     private bool _busy;
     private float _busyPosition;
     private readonly System.Windows.Forms.Timer _busyTimer = new() { Interval = 30 };
@@ -30,6 +38,9 @@ internal sealed partial class MainForm : Form
     {
         InitializeComponent();
         ApplyTheme(ThemeSettings.GetTheme());
+        Activated += (_, _) => RefreshChromeAfterActivation();
+        Deactivate += (_, _) => RefreshChromeAfterActivation();
+        menuAdvanced.Closed += (_, _) => RefreshChromeAfterActivation();
         _busyTimer.Tick += (_, _) =>
         {
             _busyPosition += 0.03f;
@@ -41,20 +52,48 @@ internal sealed partial class MainForm : Form
     private void ApplyTheme(AppTheme theme)
     {
         _currentTheme = theme;
-        ThemeManager.Apply(this, theme, menuAdvanced, btnConnect, statusStrip);
-        themeSwatches.ApplyTheme(theme);
+        // Select first: theming the menu recolors its hosted picker but keeps the selection.
+        themeSwatches.SetSelection(theme);
+        ThemeManager.Apply(this, theme, menuAdvanced, btnConnect);
+        ThemeManager.ApplyToolTip(lblStatusTip, theme);
+        ApplyPreviewNodeColors(treeFiles.Nodes);
         pnlUsageBar.Invalidate();
+        FormChromeTheme.Apply(this, theme);
+        // Previews of files on Default follow the main theme live.
+        foreach (var (fileIndex, (form, _)) in _openPreviews)
+            if (_fileThemes.Get(FileThemeKey(fileIndex)) is null) form.ApplyTheme(theme);
+    }
+
+    // Activation events fire before Windows finishes switching the active window.
+    private void RefreshChromeAfterActivation()
+    {
+        if (IsHandleCreated) BeginInvoke(() => FormChromeTheme.Apply(this, _currentTheme));
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        FormChromeTheme.Apply(this, _currentTheme);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg is 0x001A or 0x031A)
+            ApplyTheme(_currentTheme);
     }
 
     // ── Button handlers ───────────────────────────────────────────────────────
 
     private void btnConnect_Click(object sender, EventArgs e)
     {
+        if (!CloseAllPreviews()) return;
         if (_device != null)
         {
             // Connected → disconnect and reboot Neo to keyboard mode
-            NeoDevice deviceToClose = _device;
+            INeoDevice deviceToClose = _device;
             _device = null;
+            Text = BaseTitle;
             _applets.Clear();
             treeFiles.Nodes.Clear();
             btnConnect.Enabled   = false;
@@ -100,6 +139,28 @@ internal sealed partial class MainForm : Form
         }, TaskContinuationOptions.OnlyOnFaulted);
     }
 
+    /// <summary>Connects to a file-backed stand-in Neo so files can be browsed and edited
+    /// without hardware. Disconnect works the same as for a real device.</summary>
+    private void ConnectVirtualNeo()
+    {
+        if (_device != null || !btnConnect.Enabled) return;
+
+        VirtualNeoDevice device;
+        try { device = new VirtualNeoDevice(VirtualNeoDevice.DefaultFolder); }
+        catch (Exception ex)
+        {
+            SetStatus($"Could not start Virtual Neo: {ex.Message}");
+            return;
+        }
+
+        treeFiles.Nodes.Clear();
+        _device  = device;
+        _applets = device.EnumerateApplets();
+        Text     = $"{BaseTitle} \u2014 Virtual Neo";
+        PopulateTree(_applets, device.GetAvailableRam(), device.GetAvailableRom());
+        SetStatus($"Connected to Virtual Neo ({device.Folder}).");
+    }
+
     private void btnDownload_Click(object sender, EventArgs e)
     {
         if (_device is null) return;
@@ -142,6 +203,7 @@ internal sealed partial class MainForm : Form
     {
         if (_device is null) return;
         if (treeFiles.SelectedNode?.Tag is not (NeoApplet applet, int fileIndex)) return;
+        if (!EnsureNoPreviewOpen(fileIndex, "upload over")) return;
 
         using var dlg = new OpenFileDialog
         {
@@ -165,6 +227,7 @@ internal sealed partial class MainForm : Form
     {
         if (_device is null) return;
         if (treeFiles.SelectedNode?.Tag is not (NeoApplet applet, int fileIndex)) return;
+        if (!EnsureNoPreviewOpen(fileIndex, "delete")) return;
 
         string? preview = GetSelectedFilePreviewText();
         string previewLine = string.IsNullOrEmpty(preview) ? "(no preview available)" : preview;
@@ -205,37 +268,108 @@ internal sealed partial class MainForm : Form
     /// the tree label only ever shows the first few words.</summary>
     private void treeFiles_NodeMouseDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
     {
-        if (_device is null || _previewLoading) return;
+        if (FileThemeSwatchAt(e.Location) is not null) return;
         if (e.Node?.Tag is not (NeoApplet applet, int fileIndex) || !applet.IsAlphaWord) return;
-
-        string fileName = _device.GetFileAttributes(applet, fileIndex)?.FileName is { Length: > 0 } name
-            ? name : $"File {fileIndex}";
-
-        _previewLoading = true;
-        SetStatus("Loading preview\u2026", busy: true);
-        Task.Run(() => _device?.ReadFile(applet, fileIndex)).ContinueWith(t =>
-        {
-            byte[]? data = t.Result;
-            string text = data is { Length: > 0 } ? ConvertAlphaWordBytes(data) : string.Empty;
-            uint availRam = _device?.GetAvailableRam() ?? 0;
-            Invoke(() =>
-            {
-                SetStatus("Ready.");
-                try
-                {
-                    using var dlg = new FilePreviewForm(fileName, text, _currentTheme, Location, availRam,
-                        onDownload: previewText => DownloadPreviewText(fileName, previewText),
-                        onSave: (newText, onComplete) => SaveEditedFile(applet, fileIndex, newText, onComplete));
-                    dlg.ShowDialog(this);
-                }
-                finally
-                {
-                    _previewLoading = false;
-                }
-            });
-        });
+        OpenPreview(applet, fileIndex);
     }
 
+    /// <summary>Opens a file in its own preview editor, or brings its existing one to the front.</summary>
+    private void OpenPreview(NeoApplet applet, int fileIndex)
+    {
+        if (_openPreviews.TryGetValue(fileIndex, out var open))
+        {
+            if (open.Form.WindowState == FormWindowState.Minimized) open.Form.WindowState = FormWindowState.Normal;
+            open.Form.Activate();
+            return;
+        }
+        if (_device is null || !_previewsLoading.Add(fileIndex)) return;
+
+        INeoDevice device = _device;
+        NeoFileAttributes? selectedAttributes = device.GetFileAttributes(applet, fileIndex);
+        if (selectedAttributes is null)
+        {
+            _previewsLoading.Remove(fileIndex);
+            SetStatus("Could not read the file's attributes; preview not opened.");
+            return;
+        }
+        string fileName = selectedAttributes.FileName is { Length: > 0 } name
+            ? name : $"File {fileIndex}";
+
+        SetStatus("Loading preview\u2026", busy: true);
+        Task.Run(() =>
+        {
+            byte[]? data = ReadFullFile(device, applet, fileIndex, selectedAttributes);
+            if (data is not { Length: > 0 }) return (Text: (string?)null, Limit: (uint?)null);
+            try
+            {
+                return (Text: ConvertAlphaWordBytes(data), Limit: GetFileSizeLimit(device, applet, fileIndex));
+            }
+            finally { CryptographicOperations.ZeroMemory(data); }
+        }).ContinueWith(t => Invoke(() =>
+        {
+            _previewsLoading.Remove(fileIndex);
+            if (!t.IsCompletedSuccessfully)
+            {
+                SetStatus($"Could not load preview: {t.Exception?.GetBaseException().Message ?? "operation cancelled"}.");
+                return;
+            }
+            if (t.Result.Text is not { } text)
+            {
+                SetStatus("Could not read the complete file; preview not opened.");
+                return;
+            }
+            if (_device != device)
+            {
+                SetStatus("The Neo was disconnected; preview not opened.");
+                return;
+            }
+
+            SetStatus("Ready.");
+            string key = FileThemeKey(fileIndex);
+            // Cascade each new window so several previews don't stack exactly on top of each other.
+            int cascade = LogicalToDeviceUnits(28) * (_openPreviews.Count % 8);
+            var preview = new FilePreviewForm(fileName, text, _fileThemes.Get(key) ?? _currentTheme,
+                new Point(Location.X + cascade, Location.Y + cascade), t.Result.Limit,
+                onDownload: previewText => DownloadPreviewText(fileName, previewText),
+                onSave: (newText, onComplete) => SaveEditedFile(applet, fileIndex, newText, onComplete));
+            preview.ThemePicked += picked =>
+            {
+                // Picking the main theme for a file that already follows it changes nothing.
+                if (_fileThemes.Get(key) is null && picked == _currentTheme) return;
+                _fileThemes.Set(key, picked);
+                treeFiles.Invalidate();
+            };
+            preview.FormClosed += (_, _) => _openPreviews.Remove(fileIndex);
+            _openPreviews[fileIndex] = (preview, applet);
+            preview.Show(this);
+        }));
+    }
+
+    /// <summary>Closes every preview editor (each asks about unsaved changes). Returns false
+    /// if the user kept any of them open.</summary>
+    private bool CloseAllPreviews()
+    {
+        foreach (var (form, _) in _openPreviews.Values.ToList()) form.Close();
+        return _openPreviews.Count == 0;
+    }
+
+    /// <summary>Upload and Delete replace a file's contents, which would leave an open preview
+    /// editing (and later saving over) text that no longer exists on the Neo.</summary>
+    private bool EnsureNoPreviewOpen(int fileIndex, string action)
+    {
+        if (!_openPreviews.TryGetValue(fileIndex, out var open)) return true;
+        MessageBox.Show(this, $"File {fileIndex} is open in a preview editor. Close it before you {action} this file.",
+            "NeoSync - File Open", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        open.Form.Activate();
+        return false;
+    }
+
+    /// <summary>After any write, free RAM changes for every file, so open previews get fresh limits.</summary>
+    private void RefreshPreviewLimits(INeoDevice device, uint availRam)
+    {
+        foreach (var (fileIndex, (form, applet)) in _openPreviews)
+            form.UpdateFileSizeLimit(GetFileSizeLimit(device, applet, fileIndex, availRam));
+    }
     /// <summary>Writes the preview window's current text straight to disk - a plain Save-As,
     /// no device round-trip needed since it's just saving what's already shown on screen
     /// (which may include unsaved edits).</summary>
@@ -265,38 +399,55 @@ internal sealed partial class MainForm : Form
     /// <summary>Writes the preview window's edited text back to the device. The window already
     /// filters unsupported characters and enforces available RAM live as the user types, so
     /// the RAM check here is a final guard rather than the primary defense.</summary>
-    private void SaveEditedFile(NeoApplet applet, int fileIndex, string text, Action<bool> onComplete)
+    private void SaveEditedFile(NeoApplet applet, int fileIndex, string text, Action<bool, uint?> onComplete)
     {
         SetStatus("Saving\u2026", busy: true);
-        byte[] data = EncodeAlphaWordText(text);
-
-        uint availRam = _device?.GetAvailableRam() ?? 0;
-        if (availRam > 0 && data.Length + 1024 > availRam)
+        INeoDevice? device = _device;
+        if (device is null)
         {
-            SetStatus($"Save cancelled: encoded size {data.Length:N0} B exceeds available RAM {availRam:N0} B.");
+            SetStatus("Save failed: no Neo connected.");
+            onComplete(false, null);
+            return;
+        }
+
+        byte[] data = EncodeAlphaWordText(text);
+        uint? fileSizeLimit = GetFileSizeLimit(device, applet, fileIndex);
+        if (fileSizeLimit is uint limit && data.Length > limit)
+        {
+            SetStatus($"Save cancelled: encoded size {data.Length:N0} B exceeds the file limit of {limit:N0} B.");
             CryptographicOperations.ZeroMemory(data);
-            onComplete(false);
+            onComplete(false, limit);
             return;
         }
 
         Task.Run(() =>
         {
-            bool ok;
-            try { ok = _device?.WriteFile(applet, fileIndex, data) ?? false; }
+            try { return device.WriteFile(applet, fileIndex, data); }
             finally { CryptographicOperations.ZeroMemory(data); }
-
-            Invoke(() =>
+        }).ContinueWith(t => Invoke(() =>
+        {
+            if (!t.IsCompletedSuccessfully)
             {
-                SetStatus(ok ? "Saved." : "Save failed.");
-                if (ok)
-                {
-                    uint availRamAfter = _device?.GetAvailableRam() ?? 0;
-                    uint availRomAfter = _device?.GetAvailableRom() ?? 0;
-                    PopulateTree(_applets, availRamAfter, availRomAfter);
-                }
-                onComplete(ok);
-            });
-        });
+                SetStatus($"Save failed: {t.Exception?.GetBaseException().Message ?? "operation cancelled"}.");
+                onComplete(false, fileSizeLimit);
+                return;
+            }
+
+            bool ok = t.Result;
+            SetStatus(ok ? "Saved." : "Save failed.");
+            uint? refreshedLimit = fileSizeLimit;
+            uint? availRamForOthers = null;
+            if (ok)
+            {
+                uint availRamAfter = device.GetAvailableRam();
+                uint availRomAfter = device.GetAvailableRom();
+                refreshedLimit = GetFileSizeLimit(device, applet, fileIndex, availRamAfter);
+                availRamForOthers = availRamAfter;
+                PopulateTree(_applets, availRamAfter, availRomAfter);
+            }
+            onComplete(ok, refreshedLimit);
+            if (availRamForOthers is uint ram) RefreshPreviewLimits(device, ram);
+        }));
     }
 
     /// <summary>Download/Upload/Delete only ever apply to AlphaWord files -- other applets'
@@ -394,13 +545,22 @@ internal sealed partial class MainForm : Form
             : (_device?.GetAppletFileCount(alphaWord) ?? 0);
 
         int synced = 0;
+        int failed = 0;
         for (int i = 1; i <= fileCount; i++)
         {
             NeoFileAttributes? attr = _device?.GetFileAttributes(alphaWord, i);
-            if (attr is null) continue;
+            if (attr is null || _device is null)
+            {
+                failed++;
+                continue;
+            }
 
-            byte[]? data = _device?.ReadFile(alphaWord, i);
-            if (data is null || data.Length == 0) continue;
+            byte[]? data = ReadFullFile(_device, alphaWord, i, attr);
+            if (data is null || data.Length == 0)
+            {
+                failed++;
+                continue;
+            }
 
             try
             {
@@ -420,7 +580,9 @@ internal sealed partial class MainForm : Form
             }
         }
 
-        Invoke(() => SetStatus($"Quick Sync complete: {synced} file(s) saved to {folder}."));
+        Invoke(() => SetStatus(failed > 0
+            ? $"Quick Sync: {synced} file(s) saved; {failed} could not be read."
+            : $"Quick Sync complete: {synced} file(s) saved to {folder}."));
     }
 
     /// <summary>File names come from the device and shouldn't be trusted to build a
@@ -567,7 +729,7 @@ internal sealed partial class MainForm : Form
             if (earlyTransport is not null)
             {
                 DiagnosticsSettings.AppendLog(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] TryOpen=True (after switch, {elapsed}ms)\n");
-                _device = new NeoDevice(earlyTransport);
+                _device = new SynchronizedNeoDevice(new NeoDevice(earlyTransport));
                 Invoke(() => SetStatus("Enumerating files\u2026", busy: true));
                 _applets = _device.EnumerateApplets();
                 uint earlyAvailRam = _device.GetAvailableRam();
@@ -626,7 +788,7 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        _device = new NeoDevice(transport);
+        _device = new SynchronizedNeoDevice(new NeoDevice(transport));
 
         // Step 3: enumerate applets
         Invoke(() => SetStatus("Enumerating files\u2026", busy: true));
@@ -639,9 +801,38 @@ internal sealed partial class MainForm : Form
 
     // ── File transfer helpers ─────────────────────────────────────────────────
 
+    private static uint? GetFileSizeLimit(INeoDevice device, NeoApplet applet, int fileIndex,
+        uint? availableRam = null)
+    {
+        if (device is VirtualNeoDevice virtualNeo)
+            return virtualNeo.GetMaximumFileSize(applet, fileIndex);
+
+        uint free = availableRam ?? device.GetAvailableRam();
+        if (free == 0) return null; // A real Neo also reports zero when the query fails.
+        return free > NeoWriteReserveBytes ? free - NeoWriteReserveBytes : 0;
+    }
+
+    private static byte[]? ReadFullFile(INeoDevice device, NeoApplet applet, int fileIndex,
+        NeoFileAttributes? attributes = null)
+    {
+        attributes ??= device.GetFileAttributes(applet, fileIndex);
+        if (attributes is null || attributes.AllocSize > MaxFileReadBytes) return null;
+
+        // Request one extra byte when possible so stale attributes cannot silently truncate a file.
+        int readLimit = (int)Math.Min(Math.Max((ulong)attributes.AllocSize, 65536UL) + 1, MaxFileReadBytes);
+        byte[]? data = device.ReadFile(applet, fileIndex, readLimit);
+        if (data is not null && data.Length == readLimit && attributes.AllocSize < readLimit)
+        {
+            CryptographicOperations.ZeroMemory(data);
+            return null;
+        }
+        return data;
+    }
+
     private void DownloadFile(NeoApplet applet, int fileIndex, string destPath)
     {
-        byte[]? data = _device?.ReadFile(applet, fileIndex);
+        INeoDevice? device = _device;
+        byte[]? data = device is null ? null : ReadFullFile(device, applet, fileIndex);
         if (data is null || data.Length == 0)
         {
             Invoke(() => SetStatus("Download failed or file is empty."));
@@ -785,24 +976,36 @@ internal sealed partial class MainForm : Form
 
         byte[] data = EncodeAlphaWordText(text);
 
-        // Check against the device's actual available RAM (keep 1 KB buffer, matching Mac source)
-        uint availRam = _device?.GetAvailableRam() ?? 0;
-        if (availRam > 0 && data.Length + 1024 > availRam)
+        INeoDevice? device = _device;
+        if (device is null)
+        {
+            Invoke(() => SetStatus("Upload failed: no Neo connected."));
+            CryptographicOperations.ZeroMemory(data);
+            return;
+        }
+        uint? fileSizeLimit = GetFileSizeLimit(device, applet, fileIndex);
+        if (fileSizeLimit is uint limit && data.Length > limit)
         {
             Invoke(() => SetStatus(
-                $"Upload cancelled: encoded size {data.Length:N0} B exceeds available RAM {availRam:N0} B."));
+                $"Upload cancelled: encoded size {data.Length:N0} B exceeds the file limit of {limit:N0} B."));
             CryptographicOperations.ZeroMemory(data);
             return;
         }
         try
         {
-            bool ok = _device?.WriteFile(applet, fileIndex, data) ?? false;
+            bool ok = device.WriteFile(applet, fileIndex, data);
             Invoke(() => SetStatus(ok ? "Upload complete." : "Upload failed."));
             if (ok)
             {
-                uint availRamAfter = _device?.GetAvailableRam() ?? 0;
-                uint availRomAfter = _device?.GetAvailableRom() ?? 0;
-                Invoke(() => PopulateTree(_applets, availRamAfter, availRomAfter));
+                // An uploaded file replaces the slot's previous file, so it doesn't inherit its theme.
+                Invoke(() => _fileThemes.Set(FileThemeKey(fileIndex), null));
+                uint availRamAfter = device.GetAvailableRam();
+                uint availRomAfter = device.GetAvailableRom();
+                Invoke(() =>
+                {
+                    PopulateTree(_applets, availRamAfter, availRomAfter);
+                    RefreshPreviewLimits(device, availRamAfter);
+                });
             }
         }
         finally
@@ -816,41 +1019,25 @@ internal sealed partial class MainForm : Form
     /// Mirrors the encoding used by ASAlphaWordFile::importText.
     /// The Neo regenerates display break-hints on its own so we omit them here.
     /// </summary>
-    internal static byte[] EncodeAlphaWordText(string text)
-    {
-        const int minFileSize = 512;
+    internal static byte[] EncodeAlphaWordText(string text) => EncodeAlphaWordTextWithLength(text, out _);
 
+    internal static byte[] EncodeAlphaWordTextWithLength(string text, out int contentBytes)
+    {
         // Normalise to CR-only line endings (AlphaWord paragraph marker = 0x0D)
         text = text.Replace("\r\n", "\r").Replace("\n", "\r");
 
-        var result = new List<byte>(Math.Max(text.Length + 64, minFileSize));
+        var result = new List<byte>(Math.Max(text.Length + 64, AlphaWordMinimumFileBytes));
 
         foreach (char c in text)
         {
-            if (c == '\t') { result.Add(0x09); continue; }
-            if (c == '\r') { result.Add(0x0D); continue; }
-            if (c == '\n') { result.Add(0x0D); continue; } // treat stray LF as paragraph
-
-            byte code;
-            bool escape;
-            if (NeoCharacterSet.UnicodeToNeo.TryGetValue(c, out byte resolved))
-            {
-                if (resolved == 0x81) resolved = 0xac; // avoid clashing with the line-breaking-space hint byte
-                code = resolved;
-                escape = (code >= 0xa1 && code <= 0xbf) || code is 0x09 or 0x0a or 0x0d;
-            }
-            else
-            {
-                code = 0x00; // kNeoUntranslatableCharacter
-                escape = false;
-            }
-
+            NeoCharacterSet.TryEncode(c, out byte code, out bool escape);
             if (escape) { result.Add(0xb0); result.Add(code); result.Add(0xb0); }
             else result.Add(code);
         }
 
+        contentBytes = result.Count;
         // Pad to minimum file size with the AlphaWord pad byte
-        while (result.Count < minFileSize)
+        while (result.Count < AlphaWordMinimumFileBytes)
             result.Add(0xa7);
 
         return result.ToArray();
@@ -867,9 +1054,14 @@ internal sealed partial class MainForm : Form
             Invoke(() => SetStatus(ok ? "File deleted." : "Delete failed."));
             if (ok)
             {
+                Invoke(() => _fileThemes.Set(FileThemeKey(fileIndex), null));
                 uint availRam = _device?.GetAvailableRam() ?? 0;
                 uint availRom = _device?.GetAvailableRom() ?? 0;
-                Invoke(() => PopulateTree(_applets, availRam, availRom));
+                Invoke(() =>
+                {
+                    PopulateTree(_applets, availRam, availRom);
+                    if (_device is { } current) RefreshPreviewLimits(current, availRam);
+                });
             }
         }
         finally
@@ -970,6 +1162,8 @@ internal sealed partial class MainForm : Form
     {
         treeFiles.BeginUpdate();
         treeFiles.Nodes.Clear();
+        _fileInfo.Clear();
+        _fileSwatchColumnOffset = null;
         uint alphaWordUsedBytes = 0;
 
         foreach (var applet in applets)
@@ -995,8 +1189,12 @@ internal sealed partial class MainForm : Form
                 // A short upload pads to the same 512-byte minimum block as MinSize itself, so
                 // AllocSize alone can't tell "short real content" apart from "genuinely empty" --
                 // read the actual content for AlphaWord files rather than trusting size alone.
-                string? preview = isAlphaWord ? GetFilePreview(applet, i) : null;
+                FileTextStats stats = default;
+                string? preview = isAlphaWord ? GetFilePreview(applet, i, attr, out stats) : null;
                 bool hasContent = preview is not null || (attr is not null && attr.AllocSize > attr.MinSize);
+                // Slots are the only file identity the Neo has; once a slot is empty (deleted here
+                // or on the Neo itself), its theme is forgotten so a new file there starts fresh.
+                if (isAlphaWord && attr is not null && !hasContent) _fileThemes.Set(FileThemeKey(i), null);
                 // AlphaWord is always enumerated regardless of the show-all-applets toggle,
                 // so this total is a stable measure of the device's user-content usage.
                 if (isAlphaWord && attr is not null) alphaWordUsedBytes += attr.AllocSize;
@@ -1010,6 +1208,13 @@ internal sealed partial class MainForm : Form
                 }
                 var fileNode = new TreeNode(label) { Tag = (applet, i) };
                 appletNode.Nodes.Add(fileNode);
+                if (isAlphaWord)
+                {
+                    _fileInfo[i] = new FileInfoSummary(
+                        attr?.FileName is { Length: > 0 } infoName ? infoName : $"File {i}", hasContent, stats,
+                        attr is not null && (attr.Flags & NeoFileAttributes.FlagCurrent) != 0,
+                        attr is not null && attr.Password.Length > 0);
+                }
 
                 // AlphaWord-only: other applets' files aren't plain text, so a text preview
                 // wouldn't be meaningful. Every file still gets a child node (blank if no
@@ -1017,7 +1222,7 @@ internal sealed partial class MainForm : Form
                 var previewNode = new TreeNode(preview ?? string.Empty)
                 {
                     Tag         = (applet, i), // clicking the preview line selects its file too
-                    ForeColor   = SystemColors.GrayText,
+                    ForeColor   = PreviewNodeColor,
                     NodeFont    = new Font(treeFiles.Font, FontStyle.Italic)
                 };
                 fileNode.Nodes.Add(previewNode);
@@ -1046,15 +1251,22 @@ internal sealed partial class MainForm : Form
         => bytes < 1024 ? $"{bytes} B" : $"{bytes / 1024.0:0.#} KB";
 
     /// <summary>Reads a file's content and returns a short first-words preview for the tree
-    /// label. Returns null if the file couldn't be read.</summary>
-    private string? GetFilePreview(NeoApplet applet, int fileIndex, int maxWords = 8)
+    /// label, plus whole-file text stats. Returns null if the file couldn't be read.</summary>
+    private string? GetFilePreview(NeoApplet applet, int fileIndex, NeoFileAttributes? attributes,
+        out FileTextStats stats, int maxWords = 8)
     {
-        byte[]? data = _device?.ReadFile(applet, fileIndex);
+        stats = default;
+        INeoDevice? device = _device;
+        if (device is null) return null;
+        // Read the whole file so the info popup's counts aren't cut off at the default read size.
+        byte[]? data = (attributes is not null ? ReadFullFile(device, applet, fileIndex, attributes) : null)
+            ?? device.ReadFile(applet, fileIndex);
         if (data is null || data.Length == 0) return null;
 
         try
         {
             string text = ConvertAlphaWordBytes(data);
+            stats = FileTextStats.From(text);
             string[] words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (words.Length == 0) return null;
 
@@ -1105,16 +1317,240 @@ internal sealed partial class MainForm : Form
         pnlUsageBar.Invalidate();
     }
 
+    private Color PreviewNodeColor =>
+        SystemInformation.HighContrast ? SystemColors.GrayText : _currentTheme.Palette?.GrayText ?? SystemColors.GrayText;
+
+    private void ApplyPreviewNodeColors(TreeNodeCollection nodes)
+    {
+        foreach (TreeNode node in nodes)
+        {
+            if (node.Parent?.Parent is not null) node.ForeColor = PreviewNodeColor;
+            ApplyPreviewNodeColors(node.Nodes);
+        }
+    }
+
+    // ── Per-file themes ───────────────────────────────────────────────────────
+
+    private string FileThemeKey(int fileIndex)
+        => $"{(_device is VirtualNeoDevice ? "virtual" : "neo")}:alphaword:{fileIndex}";
+
+    /// <summary>The theme chosen for a file row, or null when it follows the main theme.</summary>
+    private AppTheme? FileThemeOf(TreeNode node)
+        => IsAlphaWordFileNode(node, out int fileIndex) ? _fileThemes.Get(FileThemeKey(fileIndex)) : null;
+
+    private static bool IsAlphaWordFileNode(TreeNode node, out int fileIndex)
+    {
+        fileIndex = 0;
+        if (node.Level != 1 || node.Tag is not (NeoApplet applet, int index) || !applet.IsAlphaWord) return false;
+        fileIndex = index;
+        return true;
+    }
+
+    /// <summary>Distance from a file row's left edge to the swatch column: past the widest
+    /// AlphaWord file label, so every swatch lines up instead of trailing its own label.</summary>
+    private int FileSwatchColumnOffset()
+    {
+        if (_fileSwatchColumnOffset is int cached) return cached;
+        int widest = 0;
+        foreach (TreeNode appletNode in treeFiles.Nodes)
+        foreach (TreeNode fileNode in appletNode.Nodes)
+        {
+            if (!IsAlphaWordFileNode(fileNode, out _)) continue;
+            Font font = fileNode.NodeFont ?? treeFiles.Font;
+            int width = TextRenderer.MeasureText(fileNode.Text, font).Width;
+            widest = Math.Max(widest, Math.Max(width, fileNode.Bounds.Width));
+        }
+        int offset = widest + LogicalToDeviceUnits(6);
+        _fileSwatchColumnOffset = offset;
+        return offset;
+    }
+
+    private Rectangle FileThemeSwatchRect(TreeNode node)
+    {
+        Rectangle text = node.Bounds;
+        int size = LogicalToDeviceUnits(12);
+        return new Rectangle(text.Left + FileSwatchColumnOffset(), text.Top + (text.Height - size) / 2, size, size);
+    }
+
+    private TreeNode? FileThemeSwatchAt(Point point)
+    {
+        TreeNode? node = treeFiles.GetNodeAt(point);
+        return node is not null && IsAlphaWordFileNode(node, out _) && FileThemeSwatchRect(node).Contains(point)
+            ? node : null;
+    }
+
+    private void treeFiles_DrawNode(object? sender, DrawTreeNodeEventArgs e)
+    {
+        ThemeManager.DrawTreeNodeText(e, _currentTheme);
+        if (e.DrawDefault || e.Node is null || !IsAlphaWordFileNode(e.Node, out _)) return;
+        // Files on Default show the main theme's color, so the swatch always shows what the preview will use.
+        AppTheme shown = FileThemeOf(e.Node) ?? _currentTheme;
+        ClassicPalette? chrome = SystemInformation.HighContrast ? null : _currentTheme.Palette;
+        ThemePicker.DrawSwatch(e.Graphics, FileThemeSwatchRect(e.Node), shown.SwatchColor, chrome);
+    }
+
+    private void treeFiles_MouseMove(object? sender, MouseEventArgs e)
+        => treeFiles.Cursor = FileThemeSwatchAt(e.Location) is not null ? Cursors.Hand : Cursors.Default;
+
+    private void treeFiles_MouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || FileThemeSwatchAt(e.Location) is not { } node) return;
+        if (!IsAlphaWordFileNode(node, out int fileIndex)) return;
+        treeFiles.SelectedNode = node;
+        ShowFileThemeMenu(node, fileIndex);
+    }
+
+    /// <summary>A small popup for one file: its details, a theme picker, and an option to
+    /// follow the main theme again.</summary>
+    private void ShowFileThemeMenu(TreeNode node, int fileIndex)
+    {
+        string key = FileThemeKey(fileIndex);
+        AppTheme? fileTheme = _fileThemes.Get(key);
+
+        var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+        if (_fileInfo.TryGetValue(fileIndex, out FileInfoSummary? info))
+        {
+            menu.Items.Add(new ToolStripControlHost(BuildFileInfoPanel(info, menu.Font))
+            {
+                AutoSize = true, Margin = new Padding(8, 4, 8, 4), AccessibleName = "File details"
+            });
+            menu.Items.Add(new ToolStripSeparator());
+        }
+        bool previewOpen = _openPreviews.ContainsKey(fileIndex);
+        var openPreview = new ToolStripMenuItem(previewOpen ? "Show preview editor" : "Open preview editor")
+        {
+            Font = new Font(menu.Font, FontStyle.Bold)
+        };
+        openPreview.Disposed += (_, _) => openPreview.Font.Dispose();
+        menu.Items.Add(openPreview);
+        menu.Items.Add(new ToolStripSeparator());
+        var picker = new ThemePicker { LabelOnTop = true, LabelText = "Theme" };
+        menu.Items.Add(new ToolStripControlHost(picker)
+        {
+            AutoSize = true, Margin = new Padding(8, 4, 8, 4), AccessibleName = "File theme"
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        var followMain = new ToolStripMenuItem("Default (use main theme)") { Checked = fileTheme is null };
+        menu.Items.Add(followMain);
+
+        void SetFileTheme(AppTheme? theme)
+        {
+            _fileThemes.Set(key, theme);
+            treeFiles.Invalidate();
+            if (_openPreviews.TryGetValue(fileIndex, out var open)) open.Form.ApplyTheme(theme ?? _currentTheme);
+            // The popup stays open so themes can be tried one after another.
+            picker.SetSelection(theme);
+            followMain.Checked = theme is null;
+        }
+        picker.ThemePicked += theme => SetFileTheme(theme);
+        followMain.Click += (_, _) => SetFileTheme(null);
+        // Clicking a menu item normally dismisses the popup; keep it open for "Default".
+        bool keepOpen = false;
+        menu.ItemClicked += (_, e) => keepOpen = e.ClickedItem == followMain;
+        menu.Closing += (_, e) =>
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && keepOpen) e.Cancel = true;
+            keepOpen = false;
+        };
+        if (node.Tag is (NeoApplet applet, int))
+            openPreview.Click += (_, _) => BeginInvoke(() => OpenPreview(applet, fileIndex));
+        menu.Closed += (_, _) =>
+        {
+            if (IsDisposed || !IsHandleCreated)
+            {
+                menu.Dispose();
+                return;
+            }
+            BeginInvoke(menu.Dispose);
+            RefreshChromeAfterActivation();
+        };
+
+        picker.SetSelection(fileTheme);
+        ThemeManager.ApplyMenu(menu, _currentTheme);
+        Rectangle swatch = FileThemeSwatchRect(node);
+        menu.Show(treeFiles, new Point(swatch.Left, swatch.Bottom + 2));
+    }
+
+    private static Control BuildFileInfoPanel(FileInfoSummary info, Font baseFont)
+    {
+        var table = new TableLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2,
+            BackColor = Color.Transparent, Margin = Padding.Empty, Padding = Padding.Empty
+        };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        var title = new Label
+        {
+            Text = info.Name, AutoSize = true, UseMnemonic = false,
+            Font = new Font(baseFont, FontStyle.Bold), Margin = new Padding(0, 0, 0, 4)
+        };
+        title.Disposed += (_, _) => title.Font.Dispose();
+        table.Controls.Add(title, 0, 0);
+        table.SetColumnSpan(title, 2);
+
+        void Row(string name, string value)
+        {
+            table.Controls.Add(new Label { Text = name, AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 1, 12, 1) });
+            table.Controls.Add(new Label { Text = value, AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 1, 0, 1) });
+        }
+        if (info.HasContent)
+        {
+            Row("Words", info.Stats.Words.ToString("N0"));
+            Row("Characters", info.Stats.Characters.ToString("N0"));
+            Row("Paragraphs", info.Stats.Paragraphs.ToString("N0"));
+        }
+        else
+        {
+            Row("Contents", "Empty");
+        }
+        // The Neo flags the file it was last on - the one it shows when switched on.
+        if (info.IsCurrent) Row("Active on Neo", "Yes");
+        // Only whether the file is locked; the password itself is never shown.
+        Row("Password", info.HasPassword ? "Set" : "None");
+        return table;
+    }
+
+    private sealed record FileInfoSummary(string Name, bool HasContent, FileTextStats Stats,
+        bool IsCurrent, bool HasPassword);
+
+    internal readonly record struct FileTextStats(int Words, int Characters, int Paragraphs)
+    {
+        /// <summary>Characters excludes line breaks; Paragraphs counts non-blank lines.</summary>
+        public static FileTextStats From(string text)
+        {
+            int words = 0, characters = 0, paragraphs = 0;
+            bool inWord = false, lineHasText = false;
+            foreach (char c in text)
+            {
+                if (c is '\r' or '\n')
+                {
+                    if (lineHasText) paragraphs++;
+                    lineHasText = false;
+                    inWord = false;
+                    continue;
+                }
+                characters++;
+                if (char.IsWhiteSpace(c)) { inWord = false; continue; }
+                lineHasText = true;
+                if (!inWord) { words++; inWord = true; }
+            }
+            if (lineHasText) paragraphs++;
+            return new FileTextStats(words, characters, paragraphs);
+        }
+    }
     private void pnlUsageBar_Paint(object? sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         Rectangle rect = pnlUsageBar.ClientRectangle;
-        bool themed = _currentTheme.Face is not null;
+        ClassicPalette? palette = SystemInformation.HighContrast ? null : _currentTheme.Palette;
 
-        Color trackColor  = themed ? _currentTheme.Hilight!.Value : SystemColors.ControlLight;
-        Color fillColor   = themed ? _currentTheme.Accent!.Value  : Color.SteelBlue;
-        Color borderColor = themed ? _currentTheme.Shadow!.Value  : SystemColors.ControlDark;
-        Color textColor   = themed ? _currentTheme.Text!.Value    : SystemColors.ControlText;
+        Color trackColor    = palette?.Scrollbar     ?? SystemColors.ControlLight;
+        Color fillColor     = palette?.Hilight       ?? Color.SteelBlue;
+        Color borderColor   = palette?.ButtonShadow  ?? SystemColors.ControlDark;
+        Color textColor     = palette?.WindowText    ?? SystemColors.ControlText;
+        Color fillTextColor = palette?.HilightText   ?? SystemColors.ControlText;
 
         using (var bg = new SolidBrush(trackColor))
             g.FillRectangle(bg, rect);
@@ -1126,16 +1562,23 @@ internal sealed partial class MainForm : Form
             int blockWidth = Math.Max(20, rect.Width / 6);
             int blockX = (int)(_busyPosition * rect.Width);
             var blockRect = Rectangle.Intersect(new Rectangle(blockX, 0, blockWidth, rect.Height), rect);
-            using var fg = new SolidBrush(fillColor);
-            g.FillRectangle(fg, blockRect);
+            if (!blockRect.IsEmpty)
+            {
+                using Brush fg = palette is null
+                    ? new SolidBrush(fillColor)
+                    : new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(blockX, 0, blockWidth, Math.Max(1, rect.Height)),
+                        palette.ActiveTitle, palette.GradientActiveTitle, System.Drawing.Drawing2D.LinearGradientMode.Horizontal);
+                g.FillRectangle(fg, blockRect);
+            }
         }
         else if (_usageHasData)
         {
             uint total = _usageUsedBytes + _usageFreeBytes;
             double fraction = total > 0 ? (double)_usageUsedBytes / total : 0;
             int fillWidth = (int)(rect.Width * fraction);
+            var fillRect = new Rectangle(0, 0, fillWidth, rect.Height);
             using (var fill = new SolidBrush(fillColor))
-                g.FillRectangle(fill, new Rectangle(0, 0, fillWidth, rect.Height));
+                g.FillRectangle(fill, fillRect);
 
             int percentUsed = total > 0 ? (int)Math.Round(_usageUsedBytes * 100.0 / total) : 0;
             // _flashFreeBytes is fetched (GetAvailableRom()) but deliberately not shown here -
@@ -1143,10 +1586,17 @@ internal sealed partial class MainForm : Form
             // free-byte figure next to a real usage bar was more confusing than useful.
             string text = $"{percentUsed}% used \u2014 {FormatFileSize(_usageFreeBytes)} free of {FormatFileSize(total)}";
             using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            using var textBrush = new SolidBrush(textColor);
-            g.DrawString(text, pnlUsageBar.Font, textBrush, rect, sf);
+            using (var textBrush = new SolidBrush(textColor))
+                g.DrawString(text, pnlUsageBar.Font, textBrush, rect, sf);
+            if (fillTextColor != textColor && fillWidth > 0)
+            {
+                // Text over the filled part uses the selection text color, like a classic progress bar.
+                g.SetClip(fillRect);
+                using var fillTextBrush = new SolidBrush(fillTextColor);
+                g.DrawString(text, pnlUsageBar.Font, fillTextBrush, rect, sf);
+                g.ResetClip();
+            }
         }
-
         using var border = new Pen(borderColor);
         g.DrawRectangle(border, 0, 0, rect.Width - 1, rect.Height - 1);
     }

@@ -20,8 +20,13 @@ endorsed by Renaissance Learning or AlphaSmart.
   your PC, backing up whatever was already there first.
 - Installs its own WinUSB driver for the device, since Windows blocks direct
   USB access to a device that is enumerated as a keyboard.
-- Optional classic Windows 2000-style color themes, picked from swatches in
-  the Advanced menu.
+- Optional classic Windows 2000-style color themes, picked from the same
+  swatch picker in the Advanced menu and the preview editor. Each theme uses
+  its original scheme's color roles (title bars, buttons, window, selection,
+  menus, tooltips, scrollbars, and disabled text). Themes cover the main and
+  preview window interiors; on Windows 11, their active and inactive title bars
+  and borders are colored while retaining the native window frame. Windows 10
+  keeps its standard title bar and border.
 
 ## Requirements
 
@@ -74,13 +79,37 @@ diagnostic logging, checking for updates, and color themes -- are under the
 Advanced menu. Driver and service troubleshooting is consolidated under
 Advanced > Repair NeoSync.
 
+### Virtual Neo
+
+No Neo handy? Advanced > **Connect to Virtual Neo** connects to a simulated Neo
+instead. It has the AlphaWord applet's eight files, and everything works as it does
+with a real Neo: the file tree, the preview editor and Save, Download, Upload,
+Delete, and Quick Sync. Saves that would exceed the simulated Neo's memory (about
+400 KB of text across all files) are refused, as they would be on a real device. Click
+Disconnect to leave it; the window title shows "Virtual Neo" while it's connected.
+
+The virtual files persist between sessions in `%APPDATA%\NeoSync\VirtualNeo`, stored
+unencrypted in the Neo's own AlphaWord format (not plain text).
+
 ## Using the text preview editor
 
 NeoSync has a built in text previewer and editor (refered to as the "preview editor"), for the files stored on it. To access it: double-click on the text preview in the AlphaWord tree that you want to open. A new window will load containing the full text of the file.
 
 In the preview editor you can review a file's full text before downloading it - and also make edits. It can even use it as a streamlined text editor for writing. To save the file after making edits click "Save", this saves your changes to the file stored on the Neo directly. Click "Download" to download the current text file to your computer (this includes any changes you've made in the preview editor, even if you have not clicked 'Save' yet).
 
-The preview editor has buttons for increasing and decreasing the font size, as well as a pallette of quick themes to help make reading text easier. (It defaults to your current theme selected in the Advanced menu).
+The preview editor has buttons for increasing and decreasing the font size, as well as a palette of quick themes to help make reading text easier. A file follows the theme selected in the Advanced menu until you pick one for it in the preview editor; NeoSync then remembers that file's theme. Every AlphaWord file has a small color swatch in a column beside the file list showing the theme it opens with. Click a swatch to see the file's word, character, and paragraph counts (plus whether it is the Neo's active file and whether it has a password), open it in the preview editor, choose a different theme for it, or choose **Default (use main theme)** to have it follow the main theme again. Several files can be open in preview editors at once; opening a file that is already open brings its window to the front, and Upload and Delete are blocked for a file while its preview is open. Because Neo files are identified only by their slot, a file's theme is forgotten when the file is deleted (in NeoSync or on the Neo), emptied, or replaced by an upload, so a new file in that slot starts with the main theme. Editing and saving a file keeps its theme.
+
+The editor toolbar includes **Spelling**, **Lines**, and **Stripes** tools; theme swatches sit
+in a palette below the editor. Its bottom bar shows a live word count, the percentage of the
+file's current save limit used, and the remaining encoded bytes. The counter returns after
+temporary status messages. Other files affect the limit; on a physical Neo it is an estimate
+based on reported free RAM, with a 1 KB safety margin. Spelling is
+on when a preview opens and checks the existing text as well as subsequent edits;
+it uses the spelling resources available for your Windows input language. Right-click
+an underlined word for suggestions. Windows cannot spell-check words of 64 or more letters,
+so those get a dotted underline meaning "not checked" rather than a red squiggle; hover over or right-click one for a note. Lines adds numbers for newline-separated lines in a shaded margin beside the text. Stripes alternates the background of each
+line, so a line that wraps keeps one color until the next line break. Lines and Stripes start off. These display
+aids do not change the text saved to the Neo or downloaded to your computer.
 
 ## To-do
 
@@ -88,7 +117,7 @@ The preview editor has buttons for increasing and decreasing the font size, as w
 2. Allow drag and drop text files.
 3. Support applet files.
 4. Support Neo system updates.
-5. Add more fucntionality to the preview editor (line numbers, zebra striping, character/word count, etc).
+5. Add more functionality to the preview editor (character/word count, etc).
 
 ## Building from source
 

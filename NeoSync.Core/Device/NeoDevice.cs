@@ -13,7 +13,7 @@ using NeoSync.Core.Usb;
 namespace NeoSync.Core.Device;
 
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-public sealed class NeoDevice : IDisposable
+public sealed class NeoDevice : INeoDevice
 {
     // Minimum ASM protocol version the device must support
     private const int MinProtocolVersion = 0x0230;
