@@ -4,8 +4,8 @@
 /// Advanced menu, the preview editor, and the per-file theme popup.</summary>
 internal sealed class ThemePicker : Control
 {
-    private const int SwatchSize = 22;
-    private const int SwatchGap = 3;
+    private const int SwatchSize = 33;
+    private const int SwatchGap = 4;
     private const int LabelGap = 8;
     private const int LabelTopGap = 3;
 

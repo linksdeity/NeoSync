@@ -27,6 +27,36 @@ internal sealed record ClassicPalette(
     Color Scrollbar,
     Color ScrollThumb)
 {
+    /// <summary>The scheme's desktop color. When set, text areas (the editor and file list) use
+    /// it instead of Window, with black or white text, whichever reads better.</summary>
+    public Color? Desktop { get; init; }
+
+    public Color TextAreaBack => Desktop ?? Window;
+    public Color TextAreaText => Desktop is { } d ? ReadableTextOn(d) : WindowText;
+    public Color TextAreaGrayText => Desktop is null ? GrayText : Blend(TextAreaBack, TextAreaText, 0.6);
+
+    public static Color Blend(Color a, Color b, double amount) => Color.FromArgb(
+        (int)Math.Round(a.R + (b.R - a.R) * amount),
+        (int)Math.Round(a.G + (b.G - a.G) * amount),
+        (int)Math.Round(a.B + (b.B - a.B) * amount));
+
+    public static bool HasReadableContrast(Color first, Color second) => ContrastRatio(first, second) >= 4.5;
+
+    public static double ContrastRatio(Color first, Color second)
+    {
+        double a = Luminance(first), b = Luminance(second);
+        return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
+    }
+
+    // WCAG contrast: black text wins when (L + 0.05) / 0.05 >= 1.05 / (L + 0.05).
+    public static Color ReadableTextOn(Color back) => Luminance(back) >= 0.179 ? Color.Black : Color.White;
+
+    private static double Luminance(Color color)
+    {
+        static double Channel(int c) => c / 255.0 is var s && s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        return 0.2126 * Channel(color.R) + 0.7152 * Channel(color.G) + 0.0722 * Channel(color.B);
+    }
+
     /// <summary>Parses roles in declaration order as "R G B" triples, except ScrollThumb, which
     /// classic schemes draw with ButtonShadow.</summary>
     public static ClassicPalette Parse(params string[] colors)

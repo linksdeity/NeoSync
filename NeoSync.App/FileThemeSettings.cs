@@ -16,7 +16,7 @@ internal sealed class FileThemeSettings(string path)
     {
         Load();
         return _themes!.TryGetValue(fileKey, out string? name)
-            ? AppTheme.All.FirstOrDefault(t => t.Name == name)
+            ? AppTheme.Find(name)
             : null;
     }
 

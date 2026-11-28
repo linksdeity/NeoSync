@@ -11,7 +11,7 @@ partial class MainForm
     private ToolStripMenuItem     mnuCopyDiagnostics = null!;
     private ToolStripMenuItem     mnuDiagLogging = null!;
     private ContextMenuStrip     menuAdvanced  = null!;
-    private TreeView             treeFiles     = null!;
+    private FileList             fileList      = null!;
     private Button               btnConnect    = null!;
     private Button               btnDownload   = null!;
     private Button               btnUpload     = null!;
@@ -96,7 +96,7 @@ partial class MainForm
         // Disabled for now: non-AlphaWord applets have no real functionality here yet
         // (no preview, no Quick Sync support) -- re-enable once that's built out.
         mnuShowSystem = new ToolStripMenuItem("Show all applets") { CheckOnClick = true, Enabled = false };
-        mnuShowSystem.CheckedChanged += (_, _) => { if (_applets.Count > 0) PopulateTree(_applets); };
+        mnuShowSystem.CheckedChanged += (_, _) => { if (_applets.Count > 0) PopulateFileList(_applets); };
         menuAdvanced.Items.Add(mnuShowSystem);
         mnuVirtualNeo = new ToolStripMenuItem("Connect to Virtual Neo")
         {
@@ -155,16 +155,11 @@ partial class MainForm
         // inherited from the Form -- copying it before this point captures a stale value.
         btnQuickSync.Height = btnConnect.Height;
 
-        treeFiles = new TreeView
+        fileList = new FileList(fileIndex => _fileThemes.Get(FileThemeKey(fileIndex)))
         {
-            Dock             = DockStyle.Fill,
-            ShowLines        = true,
-            ShowRootLines    = true,
-            ShowPlusMinus    = true,
-            ShowNodeToolTips = true,
-            // Owner-drawn labels keep classic selection colors and make room for file theme swatches.
-            DrawMode         = TreeViewDrawMode.OwnerDrawText,
-            Font             = new Font("Segoe UI", 9f)
+            Dock = DockStyle.Fill,
+            Font = new Font("Segoe UI", 9f),
+            AccessibleName = "Files"
         };
 
         tableLayout = new TableLayoutPanel
@@ -180,7 +175,7 @@ partial class MainForm
         tableLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         tableLayout.Controls.Add(pnlButtons,  0, 0);
         tableLayout.Controls.Add(pnlUsageBar, 0, 1);
-        tableLayout.Controls.Add(treeFiles,   0, 2);
+        tableLayout.Controls.Add(fileList,    0, 2);
 
         btnConnect.Click    += btnConnect_Click;
         btnDownload.Click   += btnDownload_Click;
@@ -189,11 +184,10 @@ partial class MainForm
         btnQuickSync.PrimaryClicked   += btnQuickSync_Click;
         btnQuickSync.SecondaryClicked += (_, _) => OpenQuickSyncFolder();
         btnAdvanced.Click   += (_, _) => menuAdvanced.Show(btnAdvanced, 0, btnAdvanced.Height);
-        treeFiles.AfterSelect += treeFiles_AfterSelect;
-        treeFiles.NodeMouseDoubleClick += treeFiles_NodeMouseDoubleClick;
-        treeFiles.DrawNode  += treeFiles_DrawNode;
-        treeFiles.MouseDown += treeFiles_MouseDown;
-        treeFiles.MouseMove += treeFiles_MouseMove;
+        fileList.SelectedIndexChanged += fileList_SelectedIndexChanged;
+        fileList.MouseDoubleClick += fileList_MouseDoubleClick;
+        fileList.InfoRequested += fileList_InfoRequested;
+        fileList.OpenRequested += fileList_OpenRequested;
 
         Controls.Add(statusStrip);
         Controls.Add(tableLayout);

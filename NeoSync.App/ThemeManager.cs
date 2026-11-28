@@ -40,6 +40,7 @@ internal static class ThemeManager
     {
         ClassicPalette? palette = SystemInformation.HighContrast ? null : theme.Palette;
         toolTip.Draw -= DrawToolTip;
+        toolTip.Popup -= PadToolTip;
         toolTip.OwnerDraw = palette is not null;
         toolTip.Tag = palette;
         if (palette is null)
@@ -51,7 +52,13 @@ internal static class ThemeManager
         toolTip.BackColor = palette.InfoWindow;
         toolTip.ForeColor = palette.InfoText;
         toolTip.Draw += DrawToolTip;
+        toolTip.Popup += PadToolTip;
     }
+
+    // Windows sizes the tooltip for its own text margins; DrawToolTip insets the text further,
+    // so without the extra room the last word wraps out of sight ("Rainy Day" -> "Rainy").
+    private static void PadToolTip(object? sender, PopupEventArgs e) =>
+        e.ToolTipSize = new Size(e.ToolTipSize.Width + 6, e.ToolTipSize.Height + 2);
 
     private static void DrawToolTip(object? sender, DrawToolTipEventArgs e)
     {
@@ -95,11 +102,9 @@ internal static class ThemeManager
                 if (button is CheckBox)
                     button.FlatAppearance.CheckedBackColor = palette.ButtonHilight;
                 break;
-            case TreeView tv:
-                tv.BackColor = palette.Window;
-                tv.ForeColor = palette.WindowText;
-                tv.LineColor = palette.ButtonShadow;
-                break;
+            case FileList files:
+                files.ApplyTheme(theme);
+                return; // FileList themes its buttons per file.
             case SlideToggleButton stb:
                 stb.ApplyTheme(theme);
                 break;
@@ -107,8 +112,8 @@ internal static class ThemeManager
                 picker.ApplyTheme(theme);
                 return;
             case TextBoxBase or ListBox or ComboBox:
-                control.BackColor = palette.Window;
-                control.ForeColor = palette.WindowText;
+                control.BackColor = palette.TextAreaBack;
+                control.ForeColor = palette.TextAreaText;
                 break;
             case Label { Enabled: false }:
                 control.BackColor = palette.ButtonFace;
@@ -135,11 +140,9 @@ internal static class ThemeManager
                 button.UseVisualStyleBackColor = true;
                 button.ForeColor = SystemColors.ControlText;
                 break;
-            case TreeView tv:
-                tv.BackColor = SystemColors.Window;
-                tv.ForeColor = SystemColors.WindowText;
-                tv.LineColor = Color.Black;
-                break;
+            case FileList files:
+                files.ApplyTheme(theme);
+                return; // FileList themes its buttons per file.
             case SlideToggleButton stb:
                 stb.ApplyTheme(AppTheme.Default);
                 break;
@@ -158,31 +161,6 @@ internal static class ThemeManager
 
         foreach (Control child in control.Controls)
             ResetRecursive(child, theme, excludedControls);
-    }
-
-    /// <summary>Draws an OwnerDrawText tree node's label with the theme's window and selection
-    /// colors; Default and high contrast use the system colors.</summary>
-    public static void DrawTreeNodeText(DrawTreeNodeEventArgs e, AppTheme theme)
-    {
-        if (e.Node?.TreeView is not { } tree || e.Bounds.IsEmpty)
-        {
-            e.DrawDefault = true;
-            return;
-        }
-
-        ClassicPalette? palette = SystemInformation.HighContrast ? null : theme.Palette;
-        bool selected = (e.State & TreeNodeStates.Selected) != 0;
-        Color highlight = palette?.Hilight ?? SystemColors.Highlight;
-        Color inactiveHighlight = palette?.ButtonShadow ?? SystemColors.ControlDark;
-        Color back = selected ? (tree.Focused ? highlight : inactiveHighlight) : tree.BackColor;
-        Color fore = selected ? palette?.HilightText ?? SystemColors.HighlightText
-            : e.Node.ForeColor.IsEmpty ? tree.ForeColor : e.Node.ForeColor;
-        Font font = e.Node.NodeFont ?? tree.Font;
-        using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
-        TextRenderer.DrawText(e.Graphics, e.Node.Text, font, e.Bounds, fore,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
-        if ((e.State & TreeNodeStates.Focused) != 0 && tree.Focused)
-            ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds, fore, back);
     }
 
     private static void ApplyMenuItems(ToolStripItemCollection items, AppTheme theme, ClassicPalette palette)

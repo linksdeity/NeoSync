@@ -22,7 +22,6 @@ internal sealed partial class MainForm : Form
     private AppTheme _currentTheme = AppTheme.Default;
     private readonly FileThemeSettings _fileThemes = new(FileThemeSettings.DefaultPath);
     private readonly Dictionary<int, FileInfoSummary> _fileInfo = new();
-    private int? _fileSwatchColumnOffset;
     // One preview window per file; the main window stays usable while they're open.
     private readonly Dictionary<int, (FilePreviewForm Form, NeoApplet Applet)> _openPreviews = new();
     private readonly HashSet<int> _previewsLoading = new();
@@ -56,7 +55,6 @@ internal sealed partial class MainForm : Form
         themeSwatches.SetSelection(theme);
         ThemeManager.Apply(this, theme, menuAdvanced, btnConnect);
         ThemeManager.ApplyToolTip(lblStatusTip, theme);
-        ApplyPreviewNodeColors(treeFiles.Nodes);
         pnlUsageBar.Invalidate();
         FormChromeTheme.Apply(this, theme);
         // Previews of files on Default follow the main theme live.
@@ -95,7 +93,7 @@ internal sealed partial class MainForm : Form
             _device = null;
             Text = BaseTitle;
             _applets.Clear();
-            treeFiles.Nodes.Clear();
+            fileList.ClearFiles();
             btnConnect.Enabled   = false;
             btnDownload.Enabled  = false;
             btnUpload.Enabled    = false;
@@ -126,7 +124,7 @@ internal sealed partial class MainForm : Form
         btnUpload.Enabled    = false;
         btnDelete.Enabled    = false;
         btnQuickSync.PrimaryEnabled = false;
-        treeFiles.Nodes.Clear();
+        fileList.ClearFiles();
         _applets.Clear();
         _device?.Dispose();
         _device = null;
@@ -153,24 +151,25 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        treeFiles.Nodes.Clear();
+        fileList.ClearFiles();
         _device  = device;
         _applets = device.EnumerateApplets();
         Text     = $"{BaseTitle} \u2014 Virtual Neo";
-        PopulateTree(_applets, device.GetAvailableRam(), device.GetAvailableRom());
+        PopulateFileList(_applets, device.GetAvailableRam(), device.GetAvailableRom());
         SetStatus($"Connected to Virtual Neo ({device.Folder}).");
     }
 
     private void btnDownload_Click(object sender, EventArgs e)
     {
         if (_device is null) return;
-        if (treeFiles.SelectedNode?.Tag is not (NeoApplet applet, int fileIndex)) return;
+        if (fileList.SelectedItem is not FileListEntry { FileIndex: int fileIndex } entry) return;
+        NeoApplet applet = entry.Applet;
 
         NeoFileAttributes? attr = _device.GetFileAttributes(applet, fileIndex);
 
-        // Re-fetch the real file name - the tree label now has a size suffix appended for display.
+        // Re-fetch the real file name - the list label has a size suffix appended for display.
         string? realName = attr?.FileName;
-        string defaultName = string.IsNullOrEmpty(realName) ? treeFiles.SelectedNode.Text : realName;
+        string defaultName = string.IsNullOrEmpty(realName) ? entry.Label : realName;
 
         PromptAndDownloadFile(applet, fileIndex, defaultName,
             onStarted:  () => btnDownload.Enabled = false,
@@ -202,7 +201,8 @@ internal sealed partial class MainForm : Form
     private void btnUpload_Click(object sender, EventArgs e)
     {
         if (_device is null) return;
-        if (treeFiles.SelectedNode?.Tag is not (NeoApplet applet, int fileIndex)) return;
+        if (fileList.SelectedItem is not FileListEntry { FileIndex: int fileIndex } entry) return;
+        NeoApplet applet = entry.Applet;
         if (!EnsureNoPreviewOpen(fileIndex, "upload over")) return;
 
         using var dlg = new OpenFileDialog
@@ -226,7 +226,8 @@ internal sealed partial class MainForm : Form
     private void btnDelete_Click(object sender, EventArgs e)
     {
         if (_device is null) return;
-        if (treeFiles.SelectedNode?.Tag is not (NeoApplet applet, int fileIndex)) return;
+        if (fileList.SelectedItem is not FileListEntry { FileIndex: int fileIndex } entry) return;
+        NeoApplet applet = entry.Applet;
         if (!EnsureNoPreviewOpen(fileIndex, "delete")) return;
 
         string? preview = GetSelectedFilePreviewText();
@@ -247,16 +248,14 @@ internal sealed partial class MainForm : Form
             }));
     }
 
-    /// <summary>Returns the preview text already shown in the tree for the selected file,
+    /// <summary>Returns the preview text already shown in the list for the selected file,
     /// without a fresh device read.</summary>
     private string? GetSelectedFilePreviewText()
     {
-        TreeNode? node = treeFiles.SelectedNode;
-        if (node is null) return null;
-        return node.Nodes.Count > 0 ? node.Nodes[0].Text : node.Text;
+        return (fileList.SelectedItem as FileListEntry)?.Preview;
     }
 
-    private void treeFiles_AfterSelect(object sender, TreeViewEventArgs e)
+    private void fileList_SelectedIndexChanged(object? sender, EventArgs e)
     {
         bool fileSelected = IsAlphaWordFileSelected();
         btnDownload.Enabled = fileSelected;
@@ -265,12 +264,13 @@ internal sealed partial class MainForm : Form
     }
 
     /// <summary>Double-clicking a file (or its preview line) shows the full decoded text -
-    /// the tree label only ever shows the first few words.</summary>
-    private void treeFiles_NodeMouseDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
+    /// the file section only ever shows the first few words.</summary>
+    private void fileList_MouseDoubleClick(object? sender, MouseEventArgs e)
     {
-        if (FileThemeSwatchAt(e.Location) is not null) return;
-        if (e.Node?.Tag is not (NeoApplet applet, int fileIndex) || !applet.IsAlphaWord) return;
-        OpenPreview(applet, fileIndex);
+        if (e.Button != MouseButtons.Left) return;
+        int index = fileList.EntryIndexFromPoint(e.Location);
+        if (index < 0 || fileList.Items[index] is not FileListEntry { Applet.IsAlphaWord: true, FileIndex: int fileIndex } entry) return;
+        OpenPreview(entry.Applet, fileIndex);
     }
 
     /// <summary>Opens a file in its own preview editor, or brings its existing one to the front.</summary>
@@ -337,7 +337,7 @@ internal sealed partial class MainForm : Form
                 // Picking the main theme for a file that already follows it changes nothing.
                 if (_fileThemes.Get(key) is null && picked == _currentTheme) return;
                 _fileThemes.Set(key, picked);
-                treeFiles.Invalidate();
+                fileList.UpdateFileTheme(fileIndex);
             };
             preview.FormClosed += (_, _) => _openPreviews.Remove(fileIndex);
             _openPreviews[fileIndex] = (preview, applet);
@@ -443,7 +443,7 @@ internal sealed partial class MainForm : Form
                 uint availRomAfter = device.GetAvailableRom();
                 refreshedLimit = GetFileSizeLimit(device, applet, fileIndex, availRamAfter);
                 availRamForOthers = availRamAfter;
-                PopulateTree(_applets, availRamAfter, availRomAfter);
+                PopulateFileList(_applets, availRamAfter, availRomAfter);
             }
             onComplete(ok, refreshedLimit);
             if (availRamForOthers is uint ram) RefreshPreviewLimits(device, ram);
@@ -454,7 +454,7 @@ internal sealed partial class MainForm : Form
     /// files can be viewed (via Show all applets) but not acted on, since preview/transfer
     /// support for non-text applet content isn't built out.</summary>
     private bool IsAlphaWordFileSelected()
-        => treeFiles.SelectedNode?.Tag is (NeoApplet applet, int) && applet.IsAlphaWord;
+        => fileList.SelectedItem is FileListEntry { Applet.IsAlphaWord: true, FileIndex: not null };
 
     private void btnQuickSync_Click(object sender, EventArgs e)
     {
@@ -734,7 +734,7 @@ internal sealed partial class MainForm : Form
                 _applets = _device.EnumerateApplets();
                 uint earlyAvailRam = _device.GetAvailableRam();
                 uint earlyAvailRom = _device.GetAvailableRom();
-                Invoke(() => PopulateTree(_applets, earlyAvailRam, earlyAvailRom));
+                Invoke(() => PopulateFileList(_applets, earlyAvailRam, earlyAvailRom));
                 return;
             }
 
@@ -796,7 +796,7 @@ internal sealed partial class MainForm : Form
         uint availRam = _device.GetAvailableRam();
         uint availRom = _device.GetAvailableRom();
 
-        Invoke(() => PopulateTree(_applets, availRam, availRom));
+        Invoke(() => PopulateFileList(_applets, availRam, availRom));
     }
 
     // ── File transfer helpers ─────────────────────────────────────────────────
@@ -998,12 +998,16 @@ internal sealed partial class MainForm : Form
             if (ok)
             {
                 // An uploaded file replaces the slot's previous file, so it doesn't inherit its theme.
-                Invoke(() => _fileThemes.Set(FileThemeKey(fileIndex), null));
+                Invoke(() =>
+                {
+                    _fileThemes.Set(FileThemeKey(fileIndex), null);
+                    fileList.UpdateFileTheme(fileIndex);
+                });
                 uint availRamAfter = device.GetAvailableRam();
                 uint availRomAfter = device.GetAvailableRom();
                 Invoke(() =>
                 {
-                    PopulateTree(_applets, availRamAfter, availRomAfter);
+                    PopulateFileList(_applets, availRamAfter, availRomAfter);
                     RefreshPreviewLimits(device, availRamAfter);
                 });
             }
@@ -1054,12 +1058,16 @@ internal sealed partial class MainForm : Form
             Invoke(() => SetStatus(ok ? "File deleted." : "Delete failed."));
             if (ok)
             {
-                Invoke(() => _fileThemes.Set(FileThemeKey(fileIndex), null));
+                Invoke(() =>
+                {
+                    _fileThemes.Set(FileThemeKey(fileIndex), null);
+                    fileList.UpdateFileTheme(fileIndex);
+                });
                 uint availRam = _device?.GetAvailableRam() ?? 0;
                 uint availRom = _device?.GetAvailableRom() ?? 0;
                 Invoke(() =>
                 {
-                    PopulateTree(_applets, availRam, availRom);
+                    PopulateFileList(_applets, availRam, availRom);
                     if (_device is { } current) RefreshPreviewLimits(current, availRam);
                 });
             }
@@ -1158,100 +1166,102 @@ internal sealed partial class MainForm : Form
 
     // ── UI helpers ────────────────────────────────────────────────────────────
 
-    private void PopulateTree(List<NeoApplet> applets, uint? availRam = null, uint? availRom = null)
+    private void PopulateFileList(List<NeoApplet> applets, uint? availRam = null, uint? availRom = null)
     {
-        treeFiles.BeginUpdate();
-        treeFiles.Nodes.Clear();
-        _fileInfo.Clear();
-        _fileSwatchColumnOffset = null;
-        uint alphaWordUsedBytes = 0;
-
-        foreach (var applet in applets)
+        FileListEntry? selected = fileList.SelectedItem as FileListEntry;
+        int topIndex = fileList.TopIndex;
+        fileList.BeginUpdate();
+        try
         {
-            // Default: show only the AlphaWord applet (user text files).
-            // "Show all applets" checkbox reveals system/font/other applets.
-            bool isAlphaWord = applet.IsAlphaWord;
-            if (!isAlphaWord && !mnuShowSystem.Checked) continue;
-            var appletNode = new TreeNode(applet.Name);
+            fileList.ClearFiles();
+            _fileInfo.Clear();
+            uint alphaWordUsedBytes = 0;
 
-            // The applet header's FileCount is not always reliable.
-            // Fall back to GET_USED_SPACE for applets that report 0 in the header.
-            int fileCount = applet.FileCount > 0
-                ? applet.FileCount
-                : (_device?.GetAppletFileCount(applet) ?? 0);
-
-            uint appletUsedBytes = 0;
-            for (int i = 1; i <= fileCount; i++)
+            foreach (var applet in applets)
             {
-                NeoFileAttributes? attr = _device?.GetFileAttributes(applet, i);
-                string label = attr?.FileName is { Length: > 0 } name ? name : $"File {i}";
+                // Default: show only the AlphaWord applet (user text files).
+                // "Show all applets" checkbox reveals system/font/other applets.
+                bool isAlphaWord = applet.IsAlphaWord;
+                if (!isAlphaWord && !mnuShowSystem.Checked) continue;
 
-                // A short upload pads to the same 512-byte minimum block as MinSize itself, so
-                // AllocSize alone can't tell "short real content" apart from "genuinely empty" --
-                // read the actual content for AlphaWord files rather than trusting size alone.
-                FileTextStats stats = default;
-                string? preview = isAlphaWord ? GetFilePreview(applet, i, attr, out stats) : null;
-                bool hasContent = preview is not null || (attr is not null && attr.AllocSize > attr.MinSize);
-                // Slots are the only file identity the Neo has; once a slot is empty (deleted here
-                // or on the Neo itself), its theme is forgotten so a new file there starts fresh.
-                if (isAlphaWord && attr is not null && !hasContent) _fileThemes.Set(FileThemeKey(i), null);
-                // AlphaWord is always enumerated regardless of the show-all-applets toggle,
-                // so this total is a stable measure of the device's user-content usage.
-                if (isAlphaWord && attr is not null) alphaWordUsedBytes += attr.AllocSize;
-                if (attr is not null) appletUsedBytes += attr.AllocSize;
-                if (attr is not null)
+                // The applet header's FileCount is not always reliable.
+                // Fall back to GET_USED_SPACE for applets that report 0 in the header.
+                int fileCount = applet.FileCount > 0
+                    ? applet.FileCount
+                    : (_device?.GetAppletFileCount(applet) ?? 0);
+
+                var files = new List<FileListEntry>(fileCount);
+                uint appletUsedBytes = 0;
+                for (int i = 1; i <= fileCount; i++)
                 {
-                    // MinSize is a constant minimum block allocation (always 512 in practice),
-                    // not the file's actual content size -- AllocSize is the one that varies
-                    // per file, and equals MinSize exactly when the file has no content.
-                    label += hasContent ? $"  ({FormatFileSize(attr.AllocSize)})" : "  (empty)";
-                }
-                var fileNode = new TreeNode(label) { Tag = (applet, i) };
-                appletNode.Nodes.Add(fileNode);
-                if (isAlphaWord)
-                {
-                    _fileInfo[i] = new FileInfoSummary(
-                        attr?.FileName is { Length: > 0 } infoName ? infoName : $"File {i}", hasContent, stats,
-                        attr is not null && (attr.Flags & NeoFileAttributes.FlagCurrent) != 0,
-                        attr is not null && attr.Password.Length > 0);
+                    NeoFileAttributes? attr = _device?.GetFileAttributes(applet, i);
+                    string label = attr?.FileName is { Length: > 0 } name ? name : $"File {i}";
+
+                    // A short upload pads to the same 512-byte minimum block as MinSize itself, so
+                    // AllocSize alone can't tell "short real content" apart from "genuinely empty" --
+                    // read the actual content for AlphaWord files rather than trusting size alone.
+                    FileTextStats stats = default;
+                    string? preview = isAlphaWord ? GetFilePreview(applet, i, attr, out stats) : null;
+                    bool hasContent = preview is not null || (attr is not null && attr.AllocSize > attr.MinSize);
+                    // AlphaWord is always enumerated regardless of the show-all-applets toggle,
+                    // so this total is a stable measure of the device's user-content usage.
+                    if (isAlphaWord && attr is not null) alphaWordUsedBytes += attr.AllocSize;
+                    if (attr is not null) appletUsedBytes += attr.AllocSize;
+                    if (attr is not null)
+                    {
+                        // MinSize is a constant minimum block allocation (always 512 in practice),
+                        // not the file's actual content size -- AllocSize is the one that varies
+                        // per file, and equals MinSize exactly when the file has no content.
+                        label += hasContent ? $"  ({FormatFileSize(attr.AllocSize)})" : "  (empty)";
+                    }
+                    files.Add(new FileListEntry(applet, i, label, preview ?? string.Empty));
+                    if (isAlphaWord)
+                    {
+                        _fileInfo[i] = new FileInfoSummary(
+                            attr?.FileName is { Length: > 0 } infoName ? infoName : $"File {i}", hasContent, stats,
+                            attr is not null && (attr.Flags & NeoFileAttributes.FlagCurrent) != 0,
+                            attr is not null && attr.Password.Length > 0);
+                    }
                 }
 
-                // AlphaWord-only: other applets' files aren't plain text, so a text preview
-                // wouldn't be meaningful. Every file still gets a child node (blank if no
-                // preview) so empty and non-empty files take up the same vertical space.
-                var previewNode = new TreeNode(preview ?? string.Empty)
-                {
-                    Tag         = (applet, i), // clicking the preview line selects its file too
-                    ForeColor   = PreviewNodeColor,
-                    NodeFont    = new Font(treeFiles.Font, FontStyle.Italic)
-                };
-                fileNode.Nodes.Add(previewNode);
-                fileNode.Expand();
+                // Only files actually consume text-storage RAM -- MinSize-only (empty) files
+                // don't, so this reflects real usage, not just "file exists".
+                string heading = fileCount > 0 ? $"{applet.Name}  ({FormatFileSize(appletUsedBytes)})" : applet.Name;
+                fileList.Items.Add(new FileListEntry(applet, null, heading, string.Empty));
+                fileList.Items.AddRange(files.ToArray());
             }
 
-            // Only files actually consume text-storage RAM -- MinSize-only (empty) files
-            // don't, so this reflects real usage, not just "file exists".
-            if (fileCount > 0) appletNode.Text += $"  ({FormatFileSize(appletUsedBytes)})";
-            appletNode.Expand();
-            treeFiles.Nodes.Add(appletNode);
+            fileList.CreateFileButtons();
+            if (selected is not null)
+                for (int i = 0; i < fileList.Items.Count; i++)
+                    if (fileList.Items[i] is FileListEntry entry && entry.Applet == selected.Applet
+                        && entry.FileIndex == selected.FileIndex)
+                    {
+                        fileList.SelectedIndex = i;
+                        break;
+                    }
+            if (fileList.Items.Count > 0) fileList.TopIndex = Math.Min(topIndex, fileList.Items.Count - 1);
+            fileList_SelectedIndexChanged(fileList, EventArgs.Empty);
+
+            bool hasFiles = applets.Any(a => a.FileCount > 0);
+            SetStatus(hasFiles ? "Ready." : "Connected - no files found.");
+            btnConnect.Text      = "Disconnect";
+            btnConnect.Enabled   = true;
+            btnQuickSync.PrimaryEnabled = true;
+            if (availRam.HasValue)
+                UpdateUsageBar(alphaWordUsedBytes, availRam.Value, availRom ?? 0);
         }
-
-        treeFiles.EndUpdate();
-
-        bool hasFiles = applets.Any(a => a.FileCount > 0);
-        SetStatus(hasFiles ? "Ready." : "Connected - no files found.");
-        btnConnect.Text      = "Disconnect";
-        btnConnect.Enabled   = true;
-        btnQuickSync.PrimaryEnabled = true;
-        if (availRam.HasValue)
-            UpdateUsageBar(alphaWordUsedBytes, availRam.Value, availRom ?? 0);
+        finally
+        {
+            fileList.EndUpdate();
+        }
     }
 
     private static string FormatFileSize(uint bytes)
         => bytes < 1024 ? $"{bytes} B" : $"{bytes / 1024.0:0.#} KB";
 
-    /// <summary>Reads a file's content and returns a short first-words preview for the tree
-    /// label, plus whole-file text stats. Returns null if the file couldn't be read.</summary>
+    /// <summary>Reads a file's content and returns a short first-words preview for its list
+    /// section, plus whole-file text stats. Returns null if the file couldn't be read.</summary>
     private string? GetFilePreview(NeoApplet applet, int fileIndex, NeoFileAttributes? attributes,
         out FileTextStats stats, int maxWords = 8)
     {
@@ -1317,92 +1327,26 @@ internal sealed partial class MainForm : Form
         pnlUsageBar.Invalidate();
     }
 
-    private Color PreviewNodeColor =>
-        SystemInformation.HighContrast ? SystemColors.GrayText : _currentTheme.Palette?.GrayText ?? SystemColors.GrayText;
-
-    private void ApplyPreviewNodeColors(TreeNodeCollection nodes)
-    {
-        foreach (TreeNode node in nodes)
-        {
-            if (node.Parent?.Parent is not null) node.ForeColor = PreviewNodeColor;
-            ApplyPreviewNodeColors(node.Nodes);
-        }
-    }
-
     // ── Per-file themes ───────────────────────────────────────────────────────
 
     private string FileThemeKey(int fileIndex)
         => $"{(_device is VirtualNeoDevice ? "virtual" : "neo")}:alphaword:{fileIndex}";
 
-    /// <summary>The theme chosen for a file row, or null when it follows the main theme.</summary>
-    private AppTheme? FileThemeOf(TreeNode node)
-        => IsAlphaWordFileNode(node, out int fileIndex) ? _fileThemes.Get(FileThemeKey(fileIndex)) : null;
-
-    private static bool IsAlphaWordFileNode(TreeNode node, out int fileIndex)
+    private void fileList_InfoRequested(FileListEntry entry)
     {
-        fileIndex = 0;
-        if (node.Level != 1 || node.Tag is not (NeoApplet applet, int index) || !applet.IsAlphaWord) return false;
-        fileIndex = index;
-        return true;
+        int index = fileList.Items.IndexOf(entry);
+        if (index >= 0 && entry.FileIndex is int fileIndex)
+            ShowFileThemeMenu(index, fileIndex);
     }
 
-    /// <summary>Distance from a file row's left edge to the swatch column: past the widest
-    /// AlphaWord file label, so every swatch lines up instead of trailing its own label.</summary>
-    private int FileSwatchColumnOffset()
+    private void fileList_OpenRequested(FileListEntry entry)
     {
-        if (_fileSwatchColumnOffset is int cached) return cached;
-        int widest = 0;
-        foreach (TreeNode appletNode in treeFiles.Nodes)
-        foreach (TreeNode fileNode in appletNode.Nodes)
-        {
-            if (!IsAlphaWordFileNode(fileNode, out _)) continue;
-            Font font = fileNode.NodeFont ?? treeFiles.Font;
-            int width = TextRenderer.MeasureText(fileNode.Text, font).Width;
-            widest = Math.Max(widest, Math.Max(width, fileNode.Bounds.Width));
-        }
-        int offset = widest + LogicalToDeviceUnits(6);
-        _fileSwatchColumnOffset = offset;
-        return offset;
-    }
-
-    private Rectangle FileThemeSwatchRect(TreeNode node)
-    {
-        Rectangle text = node.Bounds;
-        int size = LogicalToDeviceUnits(12);
-        return new Rectangle(text.Left + FileSwatchColumnOffset(), text.Top + (text.Height - size) / 2, size, size);
-    }
-
-    private TreeNode? FileThemeSwatchAt(Point point)
-    {
-        TreeNode? node = treeFiles.GetNodeAt(point);
-        return node is not null && IsAlphaWordFileNode(node, out _) && FileThemeSwatchRect(node).Contains(point)
-            ? node : null;
-    }
-
-    private void treeFiles_DrawNode(object? sender, DrawTreeNodeEventArgs e)
-    {
-        ThemeManager.DrawTreeNodeText(e, _currentTheme);
-        if (e.DrawDefault || e.Node is null || !IsAlphaWordFileNode(e.Node, out _)) return;
-        // Files on Default show the main theme's color, so the swatch always shows what the preview will use.
-        AppTheme shown = FileThemeOf(e.Node) ?? _currentTheme;
-        ClassicPalette? chrome = SystemInformation.HighContrast ? null : _currentTheme.Palette;
-        ThemePicker.DrawSwatch(e.Graphics, FileThemeSwatchRect(e.Node), shown.SwatchColor, chrome);
-    }
-
-    private void treeFiles_MouseMove(object? sender, MouseEventArgs e)
-        => treeFiles.Cursor = FileThemeSwatchAt(e.Location) is not null ? Cursors.Hand : Cursors.Default;
-
-    private void treeFiles_MouseDown(object? sender, MouseEventArgs e)
-    {
-        if (e.Button != MouseButtons.Left || FileThemeSwatchAt(e.Location) is not { } node) return;
-        if (!IsAlphaWordFileNode(node, out int fileIndex)) return;
-        treeFiles.SelectedNode = node;
-        ShowFileThemeMenu(node, fileIndex);
+        if (entry.FileIndex is int fileIndex) OpenPreview(entry.Applet, fileIndex);
     }
 
     /// <summary>A small popup for one file: its details, a theme picker, and an option to
     /// follow the main theme again.</summary>
-    private void ShowFileThemeMenu(TreeNode node, int fileIndex)
+    private void ShowFileThemeMenu(int index, int fileIndex)
     {
         string key = FileThemeKey(fileIndex);
         AppTheme? fileTheme = _fileThemes.Get(key);
@@ -1436,7 +1380,7 @@ internal sealed partial class MainForm : Form
         void SetFileTheme(AppTheme? theme)
         {
             _fileThemes.Set(key, theme);
-            treeFiles.Invalidate();
+            fileList.UpdateFileTheme(fileIndex);
             if (_openPreviews.TryGetValue(fileIndex, out var open)) open.Form.ApplyTheme(theme ?? _currentTheme);
             // The popup stays open so themes can be tried one after another.
             picker.SetSelection(theme);
@@ -1452,8 +1396,8 @@ internal sealed partial class MainForm : Form
             if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && keepOpen) e.Cancel = true;
             keepOpen = false;
         };
-        if (node.Tag is (NeoApplet applet, int))
-            openPreview.Click += (_, _) => BeginInvoke(() => OpenPreview(applet, fileIndex));
+        if (fileList.Items[index] is FileListEntry entry)
+            openPreview.Click += (_, _) => BeginInvoke(() => OpenPreview(entry.Applet, fileIndex));
         menu.Closed += (_, _) =>
         {
             if (IsDisposed || !IsHandleCreated)
@@ -1467,8 +1411,8 @@ internal sealed partial class MainForm : Form
 
         picker.SetSelection(fileTheme);
         ThemeManager.ApplyMenu(menu, _currentTheme);
-        Rectangle swatch = FileThemeSwatchRect(node);
-        menu.Show(treeFiles, new Point(swatch.Left, swatch.Bottom + 2));
+        Rectangle infoButton = fileList.InfoButtonBounds(index);
+        menu.Show(fileList, new Point(infoButton.Left, infoButton.Bottom + 2));
     }
 
     private static Control BuildFileInfoPanel(FileInfoSummary info, Font baseFont)

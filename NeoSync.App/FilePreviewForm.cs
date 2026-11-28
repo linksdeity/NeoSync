@@ -136,6 +136,10 @@ internal sealed class FilePreviewForm : Form
             WrapContents = false, Padding = new Padding(8, 4, 8, 4)
         };
         pnlPalette.Controls.Add(_themePicker);
+        // The palette row doesn't wrap, so never let the window get narrower than the swatches.
+        MinimumSize = new Size(Math.Max(MinimumSize.Width,
+            _themePicker.GetPreferredSize(Size.Empty).Width + pnlPalette.Padding.Horizontal + Width - ClientSize.Width),
+            MinimumSize.Height);
 
         _lblStatus = new Label
         {
@@ -357,12 +361,20 @@ internal sealed class FilePreviewForm : Form
         // "Default" has no override colors, so fall back to system colors.
         bool highContrast = SystemInformation.HighContrast;
         ClassicPalette? palette = highContrast ? null : theme.Palette;
+        Color back = palette?.TextAreaBack ?? SystemColors.Window;
+        Color text = palette?.TextAreaText ?? SystemColors.WindowText;
+        // A desktop-colored editor can be dark, so derive its stripes and gutter from its own
+        // text color instead of the scheme's light bevel colors.
+        bool desktop = palette?.Desktop is not null;
         _editor.SetRoleColors(palette is null ? null : new EditorRoleColors(
-            palette.Hilight, palette.GrayText, palette.ButtonShadow, palette.ButtonHilight,
+            palette.Hilight,
+            desktop ? palette.TextAreaGrayText : palette.GrayText,
+            desktop ? ClassicPalette.Blend(back, text, 0.35) : palette.ButtonShadow,
+            desktop ? ClassicPalette.Blend(back, text, 0.18) : palette.ButtonHilight,
             palette.InfoWindow, palette.InfoText, palette.ButtonDkShadow));
         _editor.ApplyTheme(
-            palette?.Window ?? SystemColors.Window,
-            palette?.WindowText ?? SystemColors.WindowText,
+            back,
+            text,
             palette?.Scrollbar ?? SystemColors.ControlLight,
             palette?.ScrollThumb ?? SystemColors.ControlDark);
         _lblStatus.ForeColor = highContrast
