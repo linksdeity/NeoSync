@@ -148,8 +148,8 @@ internal sealed class SlideToggleButton : Control
         Graphics g = e.Graphics;
         Rectangle rect = ClientRectangle;
 
-        bool themed = _theme.Face is not null;
-        if (!themed)
+        ClassicPalette? palette = _theme.Palette;
+        if (palette is null)
         {
             var state = !Enabled ? PushButtonState.Disabled
                 : _pressed ? PushButtonState.Pressed
@@ -159,16 +159,16 @@ internal sealed class SlideToggleButton : Control
         }
         else
         {
-            Color fill = (_pressed || _hover) ? _theme.Hilight!.Value : _theme.Face!.Value;
+            Color fill = _pressed ? palette.ButtonShadow : _hover ? palette.ButtonHilight : palette.ButtonFace;
             using var fillBrush = new SolidBrush(fill);
             g.FillRectangle(fillBrush, rect);
-            using var borderPen = new Pen(_theme.Shadow!.Value);
+            using var borderPen = new Pen(palette.ButtonShadow);
             g.DrawRectangle(borderPen, 0, 0, rect.Width - 1, rect.Height - 1);
         }
 
-        Color textColor     = themed ? _theme.Text!.Value : SystemColors.ControlText;
-        Color disabledColor = SystemColors.GrayText;
-        Color arrowHotColor = themed ? _theme.Shadow!.Value : SystemColors.Highlight;
+        Color textColor     = palette?.ButtonText       ?? SystemColors.ControlText;
+        Color disabledColor = palette?.GrayText         ?? SystemColors.GrayText;
+        Color arrowHotColor = palette?.HotTrackingColor ?? SystemColors.Highlight;
 
         int textAreaWidth = TextAreaWidth;
         using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -193,7 +193,7 @@ internal sealed class SlideToggleButton : Control
         using var arrowBrush = new SolidBrush(_hoverArrow ? arrowHotColor : textColor);
         g.DrawString(arrow, Font, arrowBrush, arrowRect, sf);
 
-        using var sep = new Pen(themed ? _theme.Shadow!.Value : SystemColors.ControlDark);
+        using var sep = new Pen(palette?.ButtonShadow ?? SystemColors.ControlDark);
         g.DrawLine(sep, textAreaWidth, 3, textAreaWidth, rect.Height - 3);
     }
 }

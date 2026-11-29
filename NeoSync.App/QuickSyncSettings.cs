@@ -1,31 +1,36 @@
 namespace NeoSync.App;
 
-/// <summary>Persists the user's chosen Quick Sync destination folder across runs.</summary>
+/// <summary>Persists the user's chosen Quick Sync destination folder across runs. The Virtual Neo
+/// keeps its own folder so its files never mix with a physical Neo's.</summary>
 internal static class QuickSyncSettings
 {
-    private static readonly string ConfigPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "NeoSync", "quicksync-folder.txt");
+    private static string AppDataFolder => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NeoSync");
 
-    public static string DefaultFolder => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "NeoSync");
+    private static string ConfigPath(bool virtualNeo)
+        => Path.Combine(AppDataFolder, virtualNeo ? "quicksync-folder-virtual.txt" : "quicksync-folder.txt");
 
-    public static string GetFolder()
+    public static string DefaultFolder(bool virtualNeo) => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+        virtualNeo ? "VirtualNeoSync" : "NeoSync");
+
+    public static string GetFolder(bool virtualNeo)
     {
         try
         {
-            string? saved = File.Exists(ConfigPath) ? File.ReadAllText(ConfigPath).Trim() : null;
-            return string.IsNullOrEmpty(saved) ? DefaultFolder : saved;
+            string configPath = ConfigPath(virtualNeo);
+            string? saved = File.Exists(configPath) ? File.ReadAllText(configPath).Trim() : null;
+            return string.IsNullOrEmpty(saved) ? DefaultFolder(virtualNeo) : saved;
         }
         catch
         {
-            return DefaultFolder;
+            return DefaultFolder(virtualNeo);
         }
     }
 
-    public static void SetFolder(string path)
+    public static void SetFolder(bool virtualNeo, string path)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-        File.WriteAllText(ConfigPath, path);
+        Directory.CreateDirectory(AppDataFolder);
+        File.WriteAllText(ConfigPath(virtualNeo), path);
     }
 }

@@ -41,7 +41,32 @@ internal static class NeoCharacterSet
         return map;
     }
 
-    /// <summary>True if EncodeAlphaWordText can represent this character without silently
-    /// dropping it - tab/CR/LF are always encodable regardless of the table.</summary>
-    public static bool IsSupported(char c) => c is '\t' or '\r' or '\n' || UnicodeToNeo.ContainsKey(c);
+    /// <summary>Maps a character to its Neo byte and escape flag; unsupported characters use byte 0.</summary>
+    public static bool TryEncode(char c, out byte code, out bool escape)
+    {
+        if (c is >= ' ' and <= '~')
+        {
+            code = (byte)c;
+            escape = false;
+            return true;
+        }
+
+        if (c is '\t' or '\r' or '\n')
+        {
+            code = c == '\t' ? (byte)0x09 : (byte)0x0d;
+            escape = false;
+            return true;
+        }
+
+        if (!UnicodeToNeo.TryGetValue(c, out code))
+        {
+            code = 0x00;
+            escape = false;
+            return false;
+        }
+
+        if (code == 0x81) code = 0xac; // 0x81 is the Neo line-breaking-space hint.
+        escape = (code >= 0xa1 && code <= 0xbf) || code is 0x09 or 0x0a or 0x0d;
+        return true;
+    }
 }

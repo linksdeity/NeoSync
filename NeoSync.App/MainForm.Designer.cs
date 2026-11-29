@@ -1,4 +1,4 @@
-﻿using NeoSync.Core.Ipc;
+using NeoSync.Core.Ipc;
 
 namespace NeoSync.App;
 
@@ -7,21 +7,23 @@ partial class MainForm
     private System.ComponentModel.IContainer components = null!;
 
     private Button               btnAdvanced   = null!;
-    private ToolStripMenuItem     mnuShowSystem = null!;
     private ToolStripMenuItem     mnuCopyDiagnostics = null!;
     private ToolStripMenuItem     mnuDiagLogging = null!;
     private ContextMenuStrip     menuAdvanced  = null!;
-    private TreeView             treeFiles     = null!;
+    private FileList             fileList      = null!;
+    private FileListView         fileListView  = null!;
     private Button               btnConnect    = null!;
     private Button               btnDownload   = null!;
     private Button               btnUpload     = null!;
     private Button               btnDelete     = null!;
     private SlideToggleButton    btnQuickSync  = null!;
     private ToolStripMenuItem     mnuQuickSyncFolder = null!;
+    private ToolStripMenuItem     mnuVirtualNeo = null!;
+    private const string          BaseTitle     = "NeoSync (beta)";
     private Panel                statusStrip   = null!;
     private Label                lblStatus     = null!;
     private ToolTip               lblStatusTip  = null!;
-    private ThemeSwatchPanel     themeSwatches = null!;
+    private ThemePicker          themeSwatches = null!;
     private Panel                pnlUsageBar   = null!;
     private FlowLayoutPanel      pnlButtons    = null!;
     private TableLayoutPanel     tableLayout   = null!;
@@ -43,8 +45,7 @@ partial class MainForm
         components = new System.ComponentModel.Container();
         SuspendLayout();
 
-        Text          = "NeoSync (beta)";
-        MinimumSize   = new Size(700, 620);
+        Text          = BaseTitle;
         Size          = new Size(760, 860);
         StartPosition = FormStartPosition.CenterScreen;
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -67,7 +68,7 @@ partial class MainForm
 
         // Always visible now - doubles as the busy indicator, so there's always something
         // useful to show (usage percent, a busy marquee, or just the empty track when idle).
-        pnlUsageBar = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
+        pnlUsageBar = new UsageBarPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
         pnlUsageBar.Paint += pnlUsageBar_Paint;
 
         var btnPad = new Padding(0, 0, 6, 0);
@@ -91,11 +92,13 @@ partial class MainForm
             Margin   = new Padding(0, 0, 6, 0)
         };
         menuAdvanced = new ContextMenuStrip(components);
-        // Disabled for now: non-AlphaWord applets have no real functionality here yet
-        // (no preview, no Quick Sync support) -- re-enable once that's built out.
-        mnuShowSystem = new ToolStripMenuItem("Show all applets") { CheckOnClick = true, Enabled = false };
-        mnuShowSystem.CheckedChanged += (_, _) => { if (_applets.Count > 0) PopulateTree(_applets); };
-        menuAdvanced.Items.Add(mnuShowSystem);
+        mnuVirtualNeo = new ToolStripMenuItem("Connect to Virtual Neo")
+        {
+            ToolTipText = "Edit files stored on this PC as if a Neo were plugged in and connected"
+        };
+        mnuVirtualNeo.Click += (_, _) => ConnectVirtualNeo();
+        menuAdvanced.Items.Add(mnuVirtualNeo);
+        menuAdvanced.Opening += (_, _) => mnuVirtualNeo.Enabled = _device is null && btnConnect.Enabled;
         menuAdvanced.Items.Add(new ToolStripSeparator());
         menuAdvanced.Items.Add("Repair NeoSync\u2026", null, (_, _) => new RepairNeoSyncForm().ShowDialog(this));
         menuAdvanced.Items.Add(new ToolStripSeparator());
@@ -116,14 +119,16 @@ partial class MainForm
             (_, _) => MessageBox.Show(this, $"NeoSync v{UpdateChecker.CurrentVersion}",
                 "NeoSync - About", MessageBoxButtons.OK, MessageBoxIcon.Information));
         menuAdvanced.Items.Add(new ToolStripSeparator());
-        menuAdvanced.Items.Add(new ToolStripLabel("Themes") { ForeColor = SystemColors.GrayText });
-        themeSwatches = new ThemeSwatchPanel();
+        themeSwatches = new ThemePicker { LabelOnTop = true };
         themeSwatches.ThemePicked += (theme) =>
         {
             ThemeSettings.SetTheme(theme);
             ApplyTheme(theme);
         };
-        menuAdvanced.Items.Add(new ToolStripControlHost(themeSwatches) { AutoSize = true, Margin = new Padding(0) });
+        menuAdvanced.Items.Add(new ToolStripControlHost(themeSwatches)
+        {
+            AutoSize = true, Margin = new Padding(8, 4, 8, 4), AccessibleName = "Theme"
+        });
         pnlButtons = new FlowLayoutPanel
         {
             // Dock=Top + AutoSize, not Dock=Fill - an AutoSize table row sizing a Dock=Fill
@@ -144,15 +149,12 @@ partial class MainForm
         // inherited from the Form -- copying it before this point captures a stale value.
         btnQuickSync.Height = btnConnect.Height;
 
-        treeFiles = new TreeView
+        fileList = new FileList(fileIndex => _fileThemes.Get(FileSettingsKey(fileIndex)))
         {
-            Dock             = DockStyle.Fill,
-            ShowLines        = true,
-            ShowRootLines    = true,
-            ShowPlusMinus    = true,
-            ShowNodeToolTips = true,
-            Font             = new Font("Segoe UI", 9f)
+            Font = new Font("Segoe UI", 9f),
+            AccessibleName = "Files"
         };
+        fileListView = new FileListView(fileList) { Dock = DockStyle.Fill };
 
         tableLayout = new TableLayoutPanel
         {
@@ -167,7 +169,7 @@ partial class MainForm
         tableLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         tableLayout.Controls.Add(pnlButtons,  0, 0);
         tableLayout.Controls.Add(pnlUsageBar, 0, 1);
-        tableLayout.Controls.Add(treeFiles,   0, 2);
+        tableLayout.Controls.Add(fileListView, 0, 2);
 
         btnConnect.Click    += btnConnect_Click;
         btnDownload.Click   += btnDownload_Click;
@@ -176,11 +178,17 @@ partial class MainForm
         btnQuickSync.PrimaryClicked   += btnQuickSync_Click;
         btnQuickSync.SecondaryClicked += (_, _) => OpenQuickSyncFolder();
         btnAdvanced.Click   += (_, _) => menuAdvanced.Show(btnAdvanced, 0, btnAdvanced.Height);
-        treeFiles.AfterSelect += treeFiles_AfterSelect;
-        treeFiles.NodeMouseDoubleClick += treeFiles_NodeMouseDoubleClick;
+        fileList.SelectedIndexChanged += fileList_SelectedIndexChanged;
+        fileList.MouseDoubleClick += fileList_MouseDoubleClick;
+        fileList.InfoRequested += fileList_InfoRequested;
+        fileList.OpenRequested += fileList_OpenRequested;
 
-        Controls.Add(statusStrip);
+        // Docking runs in reverse add order: the status bar must claim its strip before the
+        // filled table, or the table extends underneath it and hides the list's bottom edge.
         Controls.Add(tableLayout);
+        Controls.Add(statusStrip);
+        pnlButtons.Layout += (_, _) => QueueMinimumSizeUpdate();
+        fileList.FontChanged += (_, _) => QueueMinimumSizeUpdate();
 
         ResumeLayout(false);
         PerformLayout();

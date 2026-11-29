@@ -140,7 +140,7 @@ internal sealed class DriverSetupForm : Form
         {
             string current = _state.Hid switch
             {
-                NeoDriverKind.NotSeen            => "not yet seen on this PC",
+                NeoDriverKind.NotSeen            => "can't check - Neo isn't plugged in",
                 NeoDriverKind.WindowsHid         => "using the Windows keyboard driver",
                 NeoDriverKind.RenaissanceLearning => "using the old AlphaSmart Manager driver",
                 NeoDriverKind.DriverError        => "WinUSB failed to start - often clears itself, try Connect again first",
@@ -154,7 +154,7 @@ internal sealed class DriverSetupForm : Form
         {
             string current = _state.Comms switch
             {
-                NeoDriverKind.NotSeen            => "not yet seen on this PC",
+                NeoDriverKind.NotSeen            => "can't check - Neo isn't plugged in",
                 NeoDriverKind.RenaissanceLearning => "using the old AlphaSmart Manager driver",
                 NeoDriverKind.DriverError        => "WinUSB failed to start - often clears itself, try Connect again first",
                 NeoDriverKind.Other              => "driver was removed or replaced - reinstall needed",
@@ -192,7 +192,10 @@ internal sealed class DriverSetupForm : Form
                 icon = "\u26A0"; col = Color.DarkOrange;
                 desc = "WinUSB failed to start - often clears itself; try Connect again first"; break;
             case NeoDriverKind.NotSeen:
-                icon = "\u2717"; col = Color.Firebrick; desc = "not seen - needs setup"; break;
+                // No device entry right now: usually just unplugged (Windows prunes old entries
+                // while the installed driver package stays), so this can't say "needs setup".
+                icon = "\u2013"; col = Color.DimGray;
+                desc = "can't check - Neo isn't plugged in"; break;
             case NeoDriverKind.RenaissanceLearning:
                 icon = "\u2717"; col = Color.Firebrick; desc = "AlphaSmart Manager driver - needs replacing"; break;
             case NeoDriverKind.Other:

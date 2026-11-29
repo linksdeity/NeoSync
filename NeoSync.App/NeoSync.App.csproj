@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\NeoSync.Core\NeoSync.Core.csproj" />
+    <Using Include="System.IO" />
   </ItemGroup>
 
   <ItemGroup>
@@ -28,6 +29,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>neosync.ico</ApplicationIcon>
     <Version>0.9.10</Version>
