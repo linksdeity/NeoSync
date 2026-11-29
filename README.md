@@ -9,29 +9,32 @@ files without needing the original AlphaSmart Manager software.
 This is an independent, unofficial project. It is not affiliated with or
 endorsed by Renaissance Learning or AlphaSmart.
 
+## Version 1 released!
+
+- Virtual Neo - No need to connect a Neo device!
+- Instant spell check!
+- Tons of new file and Preview Editor features like zebra striping, file naming,
+  and word count!
+- More classic Windows styled themes!
+- Cleaned up UI and fixes!
+
 ## What it does
 
 - Connects to a Neo over USB and switches it from keyboard mode into file
   transfer mode automatically.
-- Lists the AlphaWord files on the device, with size and a short content
-  preview. The window can shrink to one file plus its heading, while keeping
-  all toolbar buttons visible with a little extra space on the right.
+- Lists the AlphaWord files on the device, with size and a short preview.
 - Downloads and uploads files as plain text.
 - Quick Sync: one click to pull every file on the device into a folder on
   your PC, backing up whatever was already there first. Physical Neos default
   to `Documents\NeoSync`; the Virtual Neo keeps its own folder, defaulting to
   `Documents\VirtualNeoSync`.
 - Preview Editor: click a file's **Open** button or double-click it to view the
-  full text before downloading it. You can also make edits!
+  full text before downloading it. You can also make edits and save right to your Neo!
 - Installs its own WinUSB driver for the device, since Windows blocks direct
   USB access to a device that is enumerated as a keyboard.
-- Optional classic Windows 2000-style color themes, picked from the same
-  swatch picker in the Advanced menu and the preview editor. Each theme uses
-  its original scheme's color roles (title bars, buttons, window, selection,
-  menus, tooltips, scrollbars, and disabled text). Themes cover the main and
-  preview window interiors; on Windows 11, their active and inactive title bars
-  and borders are colored while retaining the native window frame. Windows 10
-  keeps its standard title bar and border.
+- Optional classic Windows styled color themes.
+  On Windows 11, themed title bars keep their color when inactive; only the title
+  text dims. Windows 10 and Windows high-contrast mode retain their system title bars.
 
 ## Requirements
 
@@ -75,65 +78,59 @@ WinUSB drivers, followed by unplugging and replugging the Neo.
 
 Plug in the Neo, open NeoSync, and click Connect. Once connected, select a
 file in the list to enable Download, Delete, and Upload. You can also use
-Quick Sync to pull everything at once onto your PC. You can open the preview editor
+Quick Sync to pull everything at once onto your PC. You can open the Preview Editor
 from a file's **Open** button (see more on this below). Advanced options -- repairing or
 removing drivers, diagnostic logging, checking for updates, and color themes -- are under
 the Advanced menu. Driver and service troubleshooting is consolidated under
 Advanced > Repair NeoSync.
 
-Each file has a permanent rounded card with its name, size, and a short text preview.
-Space between cards keeps the files visually separate.
-There are no collapse controls: all file sections stay available, with smooth,
-theme-colored scrolling when needed. Click a file's text to select it, or use its **Info** and **Open** buttons.
-A marker at the left shows the selected file without hiding its theme.
+Each file is listed with its name, size, and a short text preview.
+A marker on the left shows the selected file.
 
 ### Virtual Neo
 
-No Neo handy? Advanced > **Connect to Virtual Neo** connects to a simulated Neo
+No Neo? Advanced > **Connect to Virtual Neo** connects to a simulated Neo
 instead. It has the AlphaWord applet's eight files, and everything works as it does
-with a real Neo: the file list, the preview editor and Save, Download, Upload,
-Delete, and Quick Sync. Saves that would exceed the simulated Neo's memory (about
+with a real Neo: the file list, Preview Editor, all the Save, Download, Upload,
+Delete, and Quick Sync functions. Saves that would exceed the simulated Neo's memory (about
 400 KB of text across all files) are refused, as they would be on a real device. Click
-Disconnect to leave it; the window title shows "Virtual Neo" while it's connected.
+Disconnect to stop; the window title shows "Virtual Neo" while it's connected.
 
 The virtual files persist between sessions in `%APPDATA%\NeoSync\VirtualNeo`, stored
 unencrypted in the Neo's own AlphaWord format (not plain text).
 
-## Using the text preview editor
+## Using the text Preview Editor
 
-NeoSync has a built in text previewer and editor (refered to as the "preview editor"), for the files stored on it. To access it, click **Open** beside the file or double-click its name or short text preview in the AlphaWord file list. A new window will load containing the full text of the file.
+NeoSync has a built in text previewer and editor (refered to as the "Preview Editor"), for the files stored on the Neo. To access it, click **Open** beside the file or double-click it. A new window will load containing the full text of the file.
 
-In the preview editor you can review a file's full text before downloading it - and also make edits.
+In the Preview Editor you can review a file's full text before downloading it - and also make edits.
 To save the file after making edits click "Save", this saves your changes to the file stored
-on the Neo directly. Click "Download" to download the current text file to your computer (this includes any changes you've made in
-the preview editor, even if you have not clicked 'Save' yet).
+on the Neo directly. Click "Download" to download the current text file to your computer (this includes any changes you've made in the Preview Editor, even if you have not clicked 'Save' yet).
 
-The preview editor has buttons for increasing and decreasing the font size, as well as a palette of quick themes to help make reading text easier. A file follows the theme selected in the Advanced menu until you pick one for it in the preview editor; NeoSync then remembers that file's theme and applies it to its section in the main window. Click a file's **Info** button to see its word, character, and paragraph counts (plus whether it is the Neo's active file and whether it has a password), open it in the preview editor, choose a different theme for it, or choose **Default (use main theme)** to have it follow the main theme again. Several files can be open in preview editors at once; opening a file that is already open brings its window to the front, and Upload and Delete are blocked for a file while its preview is open. File themes are saved on the computer and remembered between Neo connections, even for blank files. Because Neo files are identified only by their slot, a file's theme is forgotten when NeoSync deletes the file or replaces it with an upload, so a new file in that slot starts with the main theme. Editing and saving a file keeps its theme. The AlphaWord Plus heading is informational; only the file cards can be selected.
+The Preview Editor has buttons for increasing and decreasing the font size, as well as a palette of quick themes to help make reading text easier. A file follows the theme selected in the Advanced menu until you pick one for it in the Preview Editor; NeoSync then remembers that file's theme and applies it to its section in the main window. Click a file's **Info** button to see its word, character, and paragraph counts (plus whether it is the Neo's active file and whether it has a password), open it in the Preview Editor, choose a different theme for it, or choose **Default (use main theme)** to have it follow the main theme again. Several files can be open in Preview Editors at once; opening a file that is already open brings its window to the front, and Upload and Delete are blocked for a file while its preview is open. File themes are saved on the computer and remembered between Neo connections.
 
-Use the always-visible name field in a file's **Info** menu to edit its local label.
-When it is empty, the field shows a faded reminder that the default name will be used.
-The existing name is selected for easy replacement. Press Enter or click away to save,
-press Escape to cancel, or leave the name blank to restore its default.
-Names are saved on this computer and stay with the file number when
-its contents are deleted or replaced. Virtual Neo and physical Neo names are separate;
-physical Neos share the same numbered-slot names. These labels do not rename files on the
-Neo or change the names used by Download and Quick Sync.
+Files can be given names in the **Info** menu.
+After typing in a name press Enter or click away to save, press Escape to cancel,
+or leave the name blank to restore its default.
 
-The editor toolbar includes **Spelling**, **Lines**, and **Stripes** tools; theme swatches sit
-in a palette below the editor. Its bottom bar shows a live word count, the percentage of the
-file's current save limit used, and the remaining encoded bytes. The counter returns after
-temporary status messages. Other files affect the limit; on a physical Neo it is an estimate
-based on reported free RAM, with a 1 KB safety margin. Spelling is
-on by default and checks the existing text as well as subsequent edits;
+(Names are purely for NeoSync to give files more useful labels than the default of
+just "File 1, File 2, etc". Names are saved on your local computer and stay with the
+file number when its contents are deleted or replaced. Virtual Neo and physical Neo
+names are separate; physical Neos share the same numbered-slot names. These labels do
+not rename files on the Neo or change the names used by Download and Quick Sync.)
+
+The Preview Editor toolbar includes **Spelling**, **Lines**, and **Stripes** tools.
+File specific themes can be picked from swatches in a palette below the editor.
+Its bottom bar shows a live word count, the percentage of thefile's current save limit used, and the remaining encoded bytes.
+(Other files affect the limit; on a physical Neo it is an estimate based on reported free RAM, with a 1 KB safety margin.)
+Spelling is on by default and checks the existing text as well as subsequent edits;
 it uses the spelling resources available for your Windows input language. Font size and the
 Spelling, Lines, and Stripes choices are saved per file slot on the computer and restored
 when you reopen a preview, reconnect the Neo, or restart NeoSync. Like file themes, these
 choices reset when NeoSync deletes or uploads a replacement file; editing and saving
 preserves them. Virtual Neo settings are kept separate from physical Neo settings. Right-click
 an underlined word for suggestions or **Ignore All**; repeated words such as "the the" are
-also underlined, with an option to delete the repeat. Windows cannot spell-check words of 64 or more letters,
-so those get a dotted underline meaning "not checked" rather than a red squiggle; hover over or right-click one for a note. Lines adds numbers for newline-separated lines in a shaded margin beside the text. Stripes alternates the background of each
-line, so a line that wraps keeps one color until the next line break. Lines and Stripes start off. These display
+also underlined, with an option to delete the repeat. Windows cannot spell-check words of 64 or more letters, so those get a dotted underline meaning "not checked" rather than a red squiggle; hover over or right-click one for a note. Lines adds numbers for newline-separated lines in a shaded margin beside the text. Stripes alternates the background of each line, so a line that wraps keeps one color until the next line break. Lines and Stripes start off. These display
 aids do not change the text saved to the Neo or downloaded to your computer.
 
 ## To-do
@@ -141,7 +138,6 @@ aids do not change the text saved to the Neo or downloaded to your computer.
 1. Allow drag and drop text files.
 2. Support applet files.
 3. Support Neo system updates.
-4. Add more functionality to the preview editor (character/word count, etc).
 
 ## Building from source
 
@@ -155,7 +151,7 @@ To build the full installer (publishes the app and the background service,
 then compiles the Inno Setup script):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version "0.9.10"
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version "1.0.0"
 ```
 
 This requires a pre-signed WinUSB driver package in `installer\driver\`. See

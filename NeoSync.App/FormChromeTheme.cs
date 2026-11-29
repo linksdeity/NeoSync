@@ -38,8 +38,8 @@ internal static class FormChromeTheme
         if (palette is not null)
         {
             bool active = IsCaptionActive(form);
-            Color caption = active ? palette.ActiveTitle : palette.InactiveTitle;
-            Color foreground = active ? palette.TitleText : palette.InactiveTitleText;
+            Color caption = palette.ActiveTitle;
+            Color foreground = active ? palette.TitleText : ClassicPalette.Blend(caption, palette.TitleText, 0.75);
 
             captionColor = ToColorRef(caption);
             borderColor = ToColorRef(caption);

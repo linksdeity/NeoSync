@@ -19,7 +19,7 @@ partial class MainForm
     private SlideToggleButton    btnQuickSync  = null!;
     private ToolStripMenuItem     mnuQuickSyncFolder = null!;
     private ToolStripMenuItem     mnuVirtualNeo = null!;
-    private const string          BaseTitle     = "NeoSync (beta)";
+    private const string          BaseTitle     = "NeoSync";
     private Panel                statusStrip   = null!;
     private Label                lblStatus     = null!;
     private ToolTip               lblStatusTip  = null!;

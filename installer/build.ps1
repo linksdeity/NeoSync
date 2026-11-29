@@ -1,7 +1,7 @@
 # Builds NeoSyncSetup.exe: publishes the .NET app then compiles the Inno Setup script.
 # Run from any directory; output is installer\Output\NeoSyncSetup.exe.
 param(
-    [string]$Version = "0.9.0"
+    [string]$Version = "1.0.0"
 )
 $ErrorActionPreference = 'Stop'
 
