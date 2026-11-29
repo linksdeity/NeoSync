@@ -5,6 +5,7 @@ using NeoSync.Core.Usb;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace NeoSync.App;
 
@@ -21,11 +22,15 @@ internal sealed partial class MainForm : Form
     private bool _usageHasData;
     private AppTheme _currentTheme = AppTheme.Default;
     private readonly FileThemeSettings _fileThemes = new(FileThemeSettings.DefaultPath);
+    private readonly FileEditorSettings _fileEditorSettings = new(FileEditorSettings.DefaultPath);
+    private readonly FileNameSettings _fileNames = new(FileNameSettings.DefaultPath);
+    private bool _fileNameReadErrorReported;
     private readonly Dictionary<int, FileInfoSummary> _fileInfo = new();
     // One preview window per file; the main window stays usable while they're open.
     private readonly Dictionary<int, (FilePreviewForm Form, NeoApplet Applet)> _openPreviews = new();
     private readonly HashSet<int> _previewsLoading = new();
     private bool _busy;
+    private bool _minimumSizeUpdatePending;
     private float _busyPosition;
     private readonly System.Windows.Forms.Timer _busyTimer = new() { Interval = 30 };
 
@@ -59,7 +64,7 @@ internal sealed partial class MainForm : Form
         FormChromeTheme.Apply(this, theme);
         // Previews of files on Default follow the main theme live.
         foreach (var (fileIndex, (form, _)) in _openPreviews)
-            if (_fileThemes.Get(FileThemeKey(fileIndex)) is null) form.ApplyTheme(theme);
+            if (_fileThemes.Get(FileSettingsKey(fileIndex)) is null) form.ApplyTheme(theme);
     }
 
     // Activation events fire before Windows finishes switching the active window.
@@ -72,6 +77,39 @@ internal sealed partial class MainForm : Form
     {
         base.OnHandleCreated(e);
         FormChromeTheme.Apply(this, _currentTheme);
+        QueueMinimumSizeUpdate();
+    }
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        base.OnLayout(levent);
+        QueueMinimumSizeUpdate();
+    }
+
+    private void QueueMinimumSizeUpdate()
+    {
+        if (!IsHandleCreated || _minimumSizeUpdatePending) return;
+        _minimumSizeUpdatePending = true;
+        // Changing MinimumSize during layout can leave child bounds at the old window size.
+        BeginInvoke(() =>
+        {
+            _minimumSizeUpdatePending = false;
+            UpdateMinimumSize();
+        });
+    }
+
+    private void UpdateMinimumSize()
+    {
+        if (pnlButtons is null || fileListView is null || tableLayout is null || statusStrip is null) return;
+        Size toolbar = pnlButtons.GetPreferredSize(Size.Empty);
+        int width = toolbar.Width + pnlButtons.Margin.Horizontal + tableLayout.Padding.Horizontal
+            + LogicalToDeviceUnits(12);
+        int height = toolbar.Height + pnlButtons.Margin.Vertical
+            + (int)Math.Ceiling(tableLayout.RowStyles[1].Height)
+            + fileList.MinimumViewportHeight + fileListView.Height - fileListView.ClientSize.Height
+            + fileListView.Margin.Vertical + tableLayout.Padding.Vertical + statusStrip.Height;
+        Size minimum = SizeFromClientSize(new Size(width, height));
+        if (MinimumSize != minimum) MinimumSize = minimum;
     }
 
     protected override void WndProc(ref Message m)
@@ -154,7 +192,7 @@ internal sealed partial class MainForm : Form
         fileList.ClearFiles();
         _device  = device;
         _applets = device.EnumerateApplets();
-        Text     = $"{BaseTitle} \u2014 Virtual Neo";
+        Text     = $"{BaseTitle} - Virtual Neo";
         PopulateFileList(_applets, device.GetAvailableRam(), device.GetAvailableRom());
         SetStatus($"Connected to Virtual Neo ({device.Folder}).");
     }
@@ -167,9 +205,10 @@ internal sealed partial class MainForm : Form
 
         NeoFileAttributes? attr = _device.GetFileAttributes(applet, fileIndex);
 
-        // Re-fetch the real file name - the list label has a size suffix appended for display.
+        // Local labels and size suffixes are only for display, not download filenames.
         string? realName = attr?.FileName;
-        string defaultName = string.IsNullOrEmpty(realName) ? entry.Label : realName;
+        string defaultName = !string.IsNullOrEmpty(realName) ? realName
+            : _fileInfo.TryGetValue(fileIndex, out FileInfoSummary? info) ? info.Name : $"File {fileIndex}";
 
         PromptAndDownloadFile(applet, fileIndex, defaultName,
             onStarted:  () => btnDownload.Enabled = false,
@@ -325,13 +364,15 @@ internal sealed partial class MainForm : Form
             }
 
             SetStatus("Ready.");
-            string key = FileThemeKey(fileIndex);
+            string key = FileSettingsKey(fileIndex);
             // Cascade each new window so several previews don't stack exactly on top of each other.
             int cascade = LogicalToDeviceUnits(28) * (_openPreviews.Count % 8);
-            var preview = new FilePreviewForm(fileName, text, _fileThemes.Get(key) ?? _currentTheme,
+            var preview = new FilePreviewForm(FileDisplayName(fileIndex, fileName), text, _fileThemes.Get(key) ?? _currentTheme,
                 new Point(Location.X + cascade, Location.Y + cascade), t.Result.Limit,
                 onDownload: previewText => DownloadPreviewText(fileName, previewText),
-                onSave: (newText, onComplete) => SaveEditedFile(applet, fileIndex, newText, onComplete));
+                onSave: (newText, onComplete) => SaveEditedFile(applet, fileIndex, newText, onComplete),
+                editorOptions: _fileEditorSettings.Get(key));
+            preview.EditorOptionsChanged += options => _fileEditorSettings.Set(key, options);
             preview.ThemePicked += picked =>
             {
                 // Picking the main theme for a file that already follows it changes nothing.
@@ -450,9 +491,7 @@ internal sealed partial class MainForm : Form
         }));
     }
 
-    /// <summary>Download/Upload/Delete only ever apply to AlphaWord files -- other applets'
-    /// files can be viewed (via Show all applets) but not acted on, since preview/transfer
-    /// support for non-text applet content isn't built out.</summary>
+    /// <summary>Download, Upload, and Delete only apply to AlphaWord files.</summary>
     private bool IsAlphaWordFileSelected()
         => fileList.SelectedItem is FileListEntry { Applet.IsAlphaWord: true, FileIndex: not null };
 
@@ -479,9 +518,11 @@ internal sealed partial class MainForm : Form
         });
     }
 
+    private bool IsVirtualNeoConnected => _device is VirtualNeoDevice;
+
     private void OpenQuickSyncFolder()
     {
-        string folder = QuickSyncSettings.GetFolder();
+        string folder = QuickSyncSettings.GetFolder(IsVirtualNeoConnected);
         Directory.CreateDirectory(folder);
         try { Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true }); }
         catch (Exception ex)
@@ -493,15 +534,18 @@ internal sealed partial class MainForm : Form
 
     private void ChangeQuickSyncFolder()
     {
+        bool virtualNeo = IsVirtualNeoConnected;
         using var dlg = new FolderBrowserDialog
         {
-            Description         = "Choose the folder Quick Sync should save files to",
-            SelectedPath        = QuickSyncSettings.GetFolder(),
+            Description         = virtualNeo
+                ? "Choose the folder Quick Sync should save Virtual Neo files to"
+                : "Choose the folder Quick Sync should save files to",
+            SelectedPath        = QuickSyncSettings.GetFolder(virtualNeo),
             ShowNewFolderButton = true
         };
 
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        QuickSyncSettings.SetFolder(dlg.SelectedPath);
+        QuickSyncSettings.SetFolder(virtualNeo, dlg.SelectedPath);
         MessageBox.Show(this, $"Quick Sync will now save to:\r\n{dlg.SelectedPath}",
             "NeoSync - Quick Sync", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
@@ -512,7 +556,7 @@ internal sealed partial class MainForm : Form
     /// </summary>
     private void QuickSync()
     {
-        string folder = QuickSyncSettings.GetFolder();
+        string folder = QuickSyncSettings.GetFolder(IsVirtualNeoConnected);
         Directory.CreateDirectory(folder);
 
         string[] existing = Directory.GetFiles(folder, "*", SearchOption.TopDirectoryOnly);
@@ -606,6 +650,18 @@ internal sealed partial class MainForm : Form
     {
         // Check driver state before attempting anything.
         var driverState = NeoDriverState.Detect();
+        // Windows prunes device entries for unplugged hardware, so no entry for either mode
+        // means there's no Neo attached - not that drivers need setting up.
+        if (driverState.Hid == NeoDriverKind.NotSeen && driverState.Comms == NeoDriverKind.NotSeen)
+        {
+            Invoke(() =>
+            {
+                SetStatus("Neo not found. Plug in the Neo and click Connect again.");
+                btnConnect.Text    = "Connect";
+                btnConnect.Enabled = true;
+            });
+            return;
+        }
         if (!driverState.HidReady)
         {
             Invoke(() =>
@@ -628,9 +684,14 @@ internal sealed partial class MainForm : Form
         // then ask the service to install) instead of leaving it to SWITCH's own internal
         // WaitForWinUsb poll, so the UI can reflect it as its own distinct step and the
         // subsequent SWITCH call finds BD04 already ready and skips straight to sending bytes.
+        // DriverError means WinUSB is bound but failed to start. INSTALL_BD04's install attempt
+        // plus soft restart clears that in ~4s; SWITCH's own restart-only loop was observed to
+        // take ~26s without clearing it, so route DriverError through here too.
         if (driverState.Hid != NeoDriverKind.WinUsb)
         {
-            Invoke(() => SetStatus("Installing WinUSB driver for the Neo\u2026", busy: true));
+            Invoke(() => SetStatus(driverState.Hid == NeoDriverKind.DriverError
+                ? "Waking the Neo's USB driver\u2026"
+                : "Installing WinUSB driver for the Neo\u2026", busy: true));
             Task<bool> bd04ArrivalTask = _deviceWatcher.WaitForArrivalAsync("vid_081e&pid_bd04", 15_000);
             string installResult = NeoSyncHelperClient.Send("INSTALL_BD04");
             DiagnosticsSettings.AppendLog(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] Service INSTALL_BD04 \u2192 {installResult}\n");
@@ -1000,7 +1061,8 @@ internal sealed partial class MainForm : Form
                 // An uploaded file replaces the slot's previous file, so it doesn't inherit its theme.
                 Invoke(() =>
                 {
-                    _fileThemes.Set(FileThemeKey(fileIndex), null);
+                    _fileThemes.Set(FileSettingsKey(fileIndex), null);
+                    _fileEditorSettings.Set(FileSettingsKey(fileIndex), null);
                     fileList.UpdateFileTheme(fileIndex);
                 });
                 uint availRamAfter = device.GetAvailableRam();
@@ -1060,7 +1122,8 @@ internal sealed partial class MainForm : Form
             {
                 Invoke(() =>
                 {
-                    _fileThemes.Set(FileThemeKey(fileIndex), null);
+                    _fileThemes.Set(FileSettingsKey(fileIndex), null);
+                    _fileEditorSettings.Set(FileSettingsKey(fileIndex), null);
                     fileList.UpdateFileTheme(fileIndex);
                 });
                 uint availRam = _device?.GetAvailableRam() ?? 0;
@@ -1169,7 +1232,7 @@ internal sealed partial class MainForm : Form
     private void PopulateFileList(List<NeoApplet> applets, uint? availRam = null, uint? availRom = null)
     {
         FileListEntry? selected = fileList.SelectedItem as FileListEntry;
-        int topIndex = fileList.TopIndex;
+        int scrollOffset = fileListView.ScrollOffset;
         fileList.BeginUpdate();
         try
         {
@@ -1179,10 +1242,7 @@ internal sealed partial class MainForm : Form
 
             foreach (var applet in applets)
             {
-                // Default: show only the AlphaWord applet (user text files).
-                // "Show all applets" checkbox reveals system/font/other applets.
-                bool isAlphaWord = applet.IsAlphaWord;
-                if (!isAlphaWord && !mnuShowSystem.Checked) continue;
+                if (!applet.IsAlphaWord) continue;
 
                 // The applet header's FileCount is not always reliable.
                 // Fall back to GET_USED_SPACE for applets that report 0 in the header.
@@ -1195,33 +1255,28 @@ internal sealed partial class MainForm : Form
                 for (int i = 1; i <= fileCount; i++)
                 {
                     NeoFileAttributes? attr = _device?.GetFileAttributes(applet, i);
-                    string label = attr?.FileName is { Length: > 0 } name ? name : $"File {i}";
+                    string deviceName = attr?.FileName is { Length: > 0 } name ? name : $"File {i}";
 
                     // A short upload pads to the same 512-byte minimum block as MinSize itself, so
                     // AllocSize alone can't tell "short real content" apart from "genuinely empty" --
                     // read the actual content for AlphaWord files rather than trusting size alone.
                     FileTextStats stats = default;
-                    string? preview = isAlphaWord ? GetFilePreview(applet, i, attr, out stats) : null;
+                    string? preview = GetFilePreview(applet, i, attr, out stats);
                     bool hasContent = preview is not null || (attr is not null && attr.AllocSize > attr.MinSize);
-                    // AlphaWord is always enumerated regardless of the show-all-applets toggle,
-                    // so this total is a stable measure of the device's user-content usage.
-                    if (isAlphaWord && attr is not null) alphaWordUsedBytes += attr.AllocSize;
-                    if (attr is not null) appletUsedBytes += attr.AllocSize;
+                    string suffix = string.Empty;
                     if (attr is not null)
                     {
+                        alphaWordUsedBytes += attr.AllocSize;
+                        appletUsedBytes += attr.AllocSize;
                         // MinSize is a constant minimum block allocation (always 512 in practice),
                         // not the file's actual content size -- AllocSize is the one that varies
                         // per file, and equals MinSize exactly when the file has no content.
-                        label += hasContent ? $"  ({FormatFileSize(attr.AllocSize)})" : "  (empty)";
+                        suffix = hasContent ? $"  ({FormatFileSize(attr.AllocSize)})" : "  (empty)";
                     }
-                    files.Add(new FileListEntry(applet, i, label, preview ?? string.Empty));
-                    if (isAlphaWord)
-                    {
-                        _fileInfo[i] = new FileInfoSummary(
-                            attr?.FileName is { Length: > 0 } infoName ? infoName : $"File {i}", hasContent, stats,
-                            attr is not null && (attr.Flags & NeoFileAttributes.FlagCurrent) != 0,
-                            attr is not null && attr.Password.Length > 0);
-                    }
+                    files.Add(new FileListEntry(applet, i, FileDisplayName(i, deviceName) + suffix, preview ?? string.Empty));
+                    _fileInfo[i] = new FileInfoSummary(deviceName, suffix, hasContent, stats,
+                        attr is not null && (attr.Flags & NeoFileAttributes.FlagCurrent) != 0,
+                        attr is not null && attr.Password.Length > 0);
                 }
 
                 // Only files actually consume text-storage RAM -- MinSize-only (empty) files
@@ -1240,7 +1295,7 @@ internal sealed partial class MainForm : Form
                         fileList.SelectedIndex = i;
                         break;
                     }
-            if (fileList.Items.Count > 0) fileList.TopIndex = Math.Min(topIndex, fileList.Items.Count - 1);
+            fileListView.ScrollOffset = scrollOffset;
             fileList_SelectedIndexChanged(fileList, EventArgs.Empty);
 
             bool hasFiles = applets.Any(a => a.FileCount > 0);
@@ -1327,10 +1382,47 @@ internal sealed partial class MainForm : Form
         pnlUsageBar.Invalidate();
     }
 
-    // ── Per-file themes ───────────────────────────────────────────────────────
+    // ── Per-file settings ─────────────────────────────────────────────────────
 
-    private string FileThemeKey(int fileIndex)
+    private string FileSettingsKey(int fileIndex)
         => $"{(_device is VirtualNeoDevice ? "virtual" : "neo")}:alphaword:{fileIndex}";
+
+    private string FileDisplayName(int fileIndex, string deviceName)
+    {
+        try
+        {
+            string? name = _fileNames.Get(FileSettingsKey(fileIndex));
+            _fileNameReadErrorReported = false;
+            return name is null ? deviceName : $"File {fileIndex} - {name}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            if (!_fileNameReadErrorReported)
+            {
+                _fileNameReadErrorReported = true;
+                ReportFileNameError("read", ex);
+            }
+            return deviceName;
+        }
+    }
+
+    private void ReportFileNameError(string action, Exception ex)
+    {
+        Trace.TraceWarning($"Could not {action} file names: {ex.Message}");
+        MessageBox.Show(this, $"Could not {action} file names:\r\n{ex.Message}",
+            "NeoSync - File Names", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private void SetFileName(int fileIndex, string? name)
+    {
+        _fileNames.Set(FileSettingsKey(fileIndex), name);
+        if (_fileInfo.TryGetValue(fileIndex, out FileInfoSummary? info))
+        {
+            string displayName = FileDisplayName(fileIndex, info.Name);
+            fileList.UpdateFileLabel(fileIndex, displayName + info.LabelSuffix);
+            if (_openPreviews.TryGetValue(fileIndex, out var open)) open.Form.Text = displayName;
+        }
+    }
 
     private void fileList_InfoRequested(FileListEntry entry)
     {
@@ -1344,17 +1436,18 @@ internal sealed partial class MainForm : Form
         if (entry.FileIndex is int fileIndex) OpenPreview(entry.Applet, fileIndex);
     }
 
-    /// <summary>A small popup for one file: its details, a theme picker, and an option to
-    /// follow the main theme again.</summary>
+    /// <summary>A small popup for file details, naming, and theme choices.</summary>
     private void ShowFileThemeMenu(int index, int fileIndex)
     {
-        string key = FileThemeKey(fileIndex);
+        string key = FileSettingsKey(fileIndex);
         AppTheme? fileTheme = _fileThemes.Get(key);
 
         var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
         if (_fileInfo.TryGetValue(fileIndex, out FileInfoSummary? info))
         {
-            menu.Items.Add(new ToolStripControlHost(BuildFileInfoPanel(info, menu.Font))
+            menu.Items.Add(new ToolStripControlHost(
+                BuildFileInfoPanel(info with { Name = FileDisplayName(fileIndex, info.Name) },
+                    menu.Font, LogicalToDeviceUnits(360)))
             {
                 AutoSize = true, Margin = new Padding(8, 4, 8, 4), AccessibleName = "File details"
             });
@@ -1367,6 +1460,128 @@ internal sealed partial class MainForm : Form
         };
         openPreview.Disposed += (_, _) => openPreview.Font.Dispose();
         menu.Items.Add(openPreview);
+        var namingDevice = _device;
+        bool nameAvailable = namingDevice is not null;
+        string savedName = string.Empty;
+        if (nameAvailable)
+        {
+            try
+            {
+                savedName = _fileNames.Get(key) ?? string.Empty;
+                _fileNameReadErrorReported = false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                nameAvailable = false;
+                if (!_fileNameReadErrorReported)
+                {
+                    _fileNameReadErrorReported = true;
+                    ReportFileNameError("read", ex);
+                }
+            }
+        }
+        var nameBox = new ToolStripTextBox
+        {
+            AutoSize = false, Width = LogicalToDeviceUnits(250), Text = savedName, Enabled = nameAvailable,
+            MaxLength = FileNameSettings.MaxNameLength, AccessibleName = $"Name for File {fileIndex}",
+            AccessibleDescription = "Name file, leave empty for default",
+            ToolTipText = "Saved only in NeoSync. Enter or click away to save; leave blank for the default name."
+        };
+        var nameHint = new NamePlaceholderLabel
+        {
+            Text = nameBox.AccessibleDescription, AutoSize = true, UseMnemonic = false,
+            AccessibleRole = AccessibleRole.None
+        };
+        nameBox.TextBox.AccessibleDescription = nameBox.AccessibleDescription;
+        nameBox.TextBox.Controls.Add(nameHint);
+        nameHint.Visible = nameBox.Text.Length == 0;
+        nameBox.TextChanged += (_, _) => nameHint.Visible = nameBox.Text.Length == 0;
+
+        void PositionNameHint()
+        {
+            nameHint.Location = new Point(nameBox.TextBox.LogicalToDeviceUnits(3),
+                Math.Max(0, (nameBox.TextBox.ClientSize.Height - nameHint.Height) / 2));
+        }
+        nameBox.TextBox.SizeChanged += (_, _) => PositionNameHint();
+        nameHint.SizeChanged += (_, _) => PositionNameHint();
+        PositionNameHint();
+        menu.Items.Add(nameBox);
+        bool savingName = false, selectAllOnMouseUp = false;
+
+        bool SaveName()
+        {
+            if (!nameAvailable || nameBox.Text == savedName) return true;
+            if (savingName) return false;
+            if (namingDevice is null || _device != namingDevice)
+            {
+                nameBox.Text = savedName;
+                nameBox.Enabled = false;
+                SetStatus("The Neo changed; the file name was not saved.");
+                return true;
+            }
+            savingName = true;
+            try
+            {
+                SetFileName(fileIndex, nameBox.Text);
+                savedName = nameBox.Text.Trim();
+                if (nameBox.Text != savedName) nameBox.Text = savedName;
+                if (_fileInfo.TryGetValue(fileIndex, out FileInfoSummary? namedInfo)
+                    && menu.Items.OfType<ToolStripControlHost>().FirstOrDefault()?.Control is TableLayoutPanel details
+                    && details.GetControlFromPosition(0, 0) is Label title)
+                    title.Text = FileDisplayName(fileIndex, namedInfo.Name);
+                SetStatus($"File {fileIndex} name saved.");
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+            {
+                ReportFileNameError("save", ex);
+                BeginInvoke(() =>
+                {
+                    if (!nameBox.IsDisposed && menu.Visible) nameBox.Focus();
+                });
+                return false;
+            }
+            finally { savingName = false; }
+        }
+
+        nameBox.TextBox.GotFocus += (_, _) =>
+        {
+            nameBox.SelectAll();
+            selectAllOnMouseUp = true;
+        };
+        nameBox.TextBox.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && selectAllOnMouseUp)
+            {
+                string text = nameBox.Text;
+                BeginInvoke(() =>
+                {
+                    if (!nameBox.IsDisposed && nameBox.Focused && nameBox.Text == text) nameBox.SelectAll();
+                });
+            }
+            selectAllOnMouseUp = false;
+        };
+        nameBox.KeyDown += (_, e) =>
+        {
+            selectAllOnMouseUp = false;
+            if (e.KeyCode is not (Keys.Enter or Keys.Escape)) return;
+            e.SuppressKeyPress = true;
+            if (e.KeyCode == Keys.Escape)
+            {
+                nameBox.Text = savedName;
+                nameBox.SelectAll();
+            }
+            else SaveName();
+        };
+        nameBox.TextBox.PreviewKeyDown += (_, e) =>
+        {
+            if (e.KeyCode is Keys.Enter or Keys.Escape) e.IsInputKey = true;
+        };
+        nameBox.TextBox.LostFocus += (_, _) =>
+        {
+            selectAllOnMouseUp = false;
+            SaveName();
+        };
         menu.Items.Add(new ToolStripSeparator());
         var picker = new ThemePicker { LabelOnTop = true, LabelText = "Theme" };
         menu.Items.Add(new ToolStripControlHost(picker)
@@ -1385,15 +1600,29 @@ internal sealed partial class MainForm : Form
             // The popup stays open so themes can be tried one after another.
             picker.SetSelection(theme);
             followMain.Checked = theme is null;
+            ApplyPopupTheme(theme ?? _currentTheme);
+        }
+
+        // The popup belongs to the file, so it uses the file's theme rather than the main one.
+        void ApplyPopupTheme(AppTheme theme)
+        {
+            ThemeManager.ApplyMenu(menu, theme);
+            ThemeManager.Apply(nameBox.TextBox, theme);
+            nameHint.BackColor = nameBox.TextBox.BackColor;
+            nameHint.ForeColor = SystemInformation.HighContrast || theme.Palette is null
+                ? SystemColors.GrayText
+                : ClassicPalette.Blend(nameBox.TextBox.BackColor, nameBox.TextBox.ForeColor, 0.75);
+            menu.Invalidate(true);
         }
         picker.ThemePicked += theme => SetFileTheme(theme);
         followMain.Click += (_, _) => SetFileTheme(null);
-        // Clicking a menu item normally dismisses the popup; keep it open for "Default".
+        // Clicking Default normally dismisses the popup; keep it open for theme selection.
         bool keepOpen = false;
         menu.ItemClicked += (_, e) => keepOpen = e.ClickedItem == followMain;
         menu.Closing += (_, e) =>
         {
             if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && keepOpen) e.Cancel = true;
+            else if (!SaveName()) e.Cancel = true;
             keepOpen = false;
         };
         if (fileList.Items[index] is FileListEntry entry)
@@ -1409,13 +1638,36 @@ internal sealed partial class MainForm : Form
             RefreshChromeAfterActivation();
         };
 
+        // Read-only details and menu gutters do not move keyboard focus when clicked.
+        void SaveNameOnClick(Control control)
+        {
+            control.MouseDown += (_, _) => SaveName();
+            foreach (Control child in control.Controls) SaveNameOnClick(child);
+        }
+        foreach (ToolStripControlHost host in menu.Items.OfType<ToolStripControlHost>())
+            if (host != nameBox) SaveNameOnClick(host.Control);
+        menu.MouseDown += (_, e) =>
+        {
+            if (!nameBox.Bounds.Contains(e.Location)) SaveName();
+        };
+
         picker.SetSelection(fileTheme);
-        ThemeManager.ApplyMenu(menu, _currentTheme);
+        ApplyPopupTheme(fileTheme ?? _currentTheme);
         Rectangle infoButton = fileList.InfoButtonBounds(index);
         menu.Show(fileList, new Point(infoButton.Left, infoButton.Bottom + 2));
     }
 
-    private static Control BuildFileInfoPanel(FileInfoSummary info, Font baseFont)
+    private sealed class NamePlaceholderLabel : Label
+    {
+        protected override void WndProc(ref Message m)
+        {
+            // Mouse input, including the native context menu, belongs to the text box.
+            if (m.Msg == 0x0084) m.Result = new IntPtr(-1);
+            else base.WndProc(ref m);
+        }
+    }
+
+    private static Control BuildFileInfoPanel(FileInfoSummary info, Font baseFont, int maxNameWidth)
     {
         var table = new TableLayoutPanel
         {
@@ -1428,7 +1680,8 @@ internal sealed partial class MainForm : Form
         var title = new Label
         {
             Text = info.Name, AutoSize = true, UseMnemonic = false,
-            Font = new Font(baseFont, FontStyle.Bold), Margin = new Padding(0, 0, 0, 4)
+            Font = new Font(baseFont, FontStyle.Bold), Margin = new Padding(0, 0, 0, 4),
+            MaximumSize = new Size(maxNameWidth, 0)
         };
         title.Disposed += (_, _) => title.Font.Dispose();
         table.Controls.Add(title, 0, 0);
@@ -1456,7 +1709,7 @@ internal sealed partial class MainForm : Form
         return table;
     }
 
-    private sealed record FileInfoSummary(string Name, bool HasContent, FileTextStats Stats,
+    private sealed record FileInfoSummary(string Name, string LabelSuffix, bool HasContent, FileTextStats Stats,
         bool IsCurrent, bool HasPassword);
 
     internal readonly record struct FileTextStats(int Words, int Characters, int Paragraphs)
@@ -1488,6 +1741,7 @@ internal sealed partial class MainForm : Form
     {
         Graphics g = e.Graphics;
         Rectangle rect = pnlUsageBar.ClientRectangle;
+        if (rect.Width <= 0 || rect.Height <= 0) return;
         ClassicPalette? palette = SystemInformation.HighContrast ? null : _currentTheme.Palette;
 
         Color trackColor    = palette?.Scrollbar     ?? SystemColors.ControlLight;
@@ -1535,13 +1789,20 @@ internal sealed partial class MainForm : Form
             if (fillTextColor != textColor && fillWidth > 0)
             {
                 // Text over the filled part uses the selection text color, like a classic progress bar.
-                g.SetClip(fillRect);
+                var state = g.Save();
+                g.SetClip(fillRect, System.Drawing.Drawing2D.CombineMode.Intersect);
                 using var fillTextBrush = new SolidBrush(fillTextColor);
                 g.DrawString(text, pnlUsageBar.Font, fillTextBrush, rect, sf);
-                g.ResetClip();
+                g.Restore(state);
             }
         }
         using var border = new Pen(borderColor);
         g.DrawRectangle(border, 0, 0, rect.Width - 1, rect.Height - 1);
+    }
+
+    private sealed class UsageBarPanel : Panel
+    {
+        public UsageBarPanel() => SetStyle(ControlStyles.ResizeRedraw
+            | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
     }
 }

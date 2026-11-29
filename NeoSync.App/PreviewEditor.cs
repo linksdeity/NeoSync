@@ -50,6 +50,11 @@ internal sealed class PreviewEditor : Forms.UserControl
     private readonly System.Windows.Threading.DispatcherTimer _wordTipTimer;
     private bool _overUncheckedWord;
     private System.Windows.Controls.ContextMenu? _uncheckedWordMenu;
+    private bool _spellCheckEnabled = true;
+    private WindowsSpellChecker? _speller;
+    // Sorted by start and non-overlapping; kept in step with every text change.
+    private readonly List<SpellingIssue> _spellingIssues = [];
+    private readonly HashSet<string> _ignoredWords = new(StringComparer.Ordinal);
 
     public PreviewEditor()
     {
@@ -66,14 +71,13 @@ internal sealed class PreviewEditor : Forms.UserControl
             BorderThickness = new Thickness(0),
             Padding = new Thickness(0),
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
-            FontSize = 10 * 96.0 / 72.0,
-            SpellCheck = { IsEnabled = true }
+            FontSize = 10 * 96.0 / 72.0
         };
+        _background = new EditorBackground(this, _editor) { IsHitTestVisible = false };
         _inputLanguages = InputLanguageManager.Current;
         UpdateLanguage();
         _inputLanguages.InputLanguageChanged += InputLanguageChanged;
 
-        _background = new EditorBackground(this, _editor) { IsHitTestVisible = false };
         var root = new Grid { ClipToBounds = true };
         root.Children.Add(_background);
         root.Children.Add(_editor);
@@ -146,24 +150,21 @@ internal sealed class PreviewEditor : Forms.UserControl
         }
     }
 
-    /// <summary>Enables the native WPF spell checker, initially enabled.</summary>
+    /// <summary>
+    /// Checks spelling with the Windows spell checker for the current input language, initially
+    /// enabled. Checking runs on the UI thread: the whole text when it is assigned or the language
+    /// changes, and only the words around each edit after that.
+    /// </summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool SpellCheckEnabled
     {
-        get => _editor.SpellCheck.IsEnabled;
+        get => _spellCheckEnabled;
         set
         {
-            if (_editor.SpellCheck.IsEnabled == value) return;
-            _editor.SpellCheck.IsEnabled = value;
-            if (!value)
-            {
-                HideWordTip();
-                // WPF leaves squiggles on lines it doesn't re-render; resetting the brush redraws them all.
-                Brush foreground = _editor.Foreground;
-                _editor.Foreground = Brushes.Transparent;
-                _editor.Foreground = foreground;
-            }
-            _background.InvalidateVisual();
+            if (_spellCheckEnabled == value) return;
+            _spellCheckEnabled = value;
+            if (!value) HideWordTip();
+            RecheckSpelling();
         }
     }
 
@@ -197,7 +198,7 @@ internal sealed class PreviewEditor : Forms.UserControl
     /// <summary>
     /// Applies opaque editor and scrollbar colors. Stripe and number colors use the role colors
     /// from <see cref="SetRoleColors"/> or are blended from the editor colors. System colors take
-    /// precedence while Windows high contrast is enabled. Spelling suggestion colors remain system controlled.
+    /// precedence while Windows high contrast is enabled. Misspellings are always underlined in red.
     /// </summary>
     public void ApplyTheme(Color background, Color foreground, Color track, Color thumb)
     {
@@ -216,9 +217,9 @@ internal sealed class PreviewEditor : Forms.UserControl
     /// <summary>Moves keyboard focus into the editor; call after the control is visible.</summary>
     public bool FocusEditor() => _host.Focus() && _editor.Focus();
 
-    // Windows' spell checker (ISpellChecker, which WPF uses) returns no result at all for words of
-    // 64+ characters, so their spelling can't be established. They get a distinct dotted underline
-    // and tooltip instead of a misspelling squiggle.
+    // The Windows spell checker returns no result at all for words of 64+ characters, so their
+    // spelling can't be established. They get a distinct dotted underline and tooltip instead of
+    // a misspelling squiggle.
     private const int UncheckedWordLength = 64;
     private const string UncheckedWordTip =
         "Too long for Windows to spell-check (64 or more letters). This word was not checked.";
@@ -254,7 +255,7 @@ internal sealed class PreviewEditor : Forms.UserControl
     }
 
     private bool IsUncheckedWordAt(int index) =>
-        _editor.SpellCheck.IsEnabled && IsInUncheckedWord(_editor.Text, index);
+        _spellCheckEnabled && IsInUncheckedWord(_editor.Text, index);
 
     // Setting TextBox.ToolTip while the pointer is already over the editor never opens it, so the
     // hint is opened directly once the pointer rests on an unchecked word.
@@ -286,13 +287,13 @@ internal sealed class PreviewEditor : Forms.UserControl
         _wordTip.IsOpen = false;
     }
 
-    // WPF builds its default menu (with spelling suggestions) only when ContextMenu is unset, so a
-    // custom menu is assigned just before opening, and only over an unchecked word.
+    // A custom menu is assigned just before opening over a misspelled or unchecked word; elsewhere
+    // the value is cleared so WPF shows its default Cut/Copy/Paste menu.
     private void EditorPreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         HideWordTip();
-        PrepareContextMenu(IsUncheckedWordAt(
-            _editor.GetCharacterIndexFromPoint(e.GetPosition(_editor), snapToText: false)));
+        int index = _editor.GetCharacterIndexFromPoint(e.GetPosition(_editor), snapToText: false);
+        PrepareContextMenu(index, index);
     }
 
     private void EditorPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -301,14 +302,18 @@ internal sealed class PreviewEditor : Forms.UserControl
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.Apps || (key == Key.F10 && Keyboard.Modifiers == System.Windows.Input.ModifierKeys.Shift))
         {
+            // The caret may sit just after the word it belongs to.
             int caret = _editor.CaretIndex;
-            PrepareContextMenu(IsUncheckedWordAt(caret) || IsUncheckedWordAt(caret - 1));
+            PrepareContextMenu(caret, caret - 1);
         }
     }
 
-    private void PrepareContextMenu(bool uncheckedWord)
+    private void PrepareContextMenu(int index, int fallbackIndex)
     {
-        if (uncheckedWord) _editor.ContextMenu = _uncheckedWordMenu ??= CreateUncheckedWordMenu();
+        if ((FindSpellingIssue(index) ?? FindSpellingIssue(fallbackIndex)) is SpellingIssue issue)
+            _editor.ContextMenu = CreateSpellingMenu(issue);
+        else if (IsUncheckedWordAt(index) || IsUncheckedWordAt(fallbackIndex))
+            _editor.ContextMenu = _uncheckedWordMenu ??= CreateUncheckedWordMenu();
         else _editor.ClearValue(FrameworkElement.ContextMenuProperty);
     }
 
@@ -321,12 +326,196 @@ internal sealed class PreviewEditor : Forms.UserControl
             IsEnabled = false
         });
         menu.Items.Add(new Separator());
+        AddClipboardItems(menu);
+        return menu;
+    }
+
+    private const int MaxSuggestions = 5;
+
+    private System.Windows.Controls.ContextMenu CreateSpellingMenu(SpellingIssue issue)
+    {
+        var menu = new System.Windows.Controls.ContextMenu();
+        string word = _editor.Text.Substring(issue.Start, issue.Length);
+        if (issue.Action == SpellingAction.Delete)
+        {
+            menu.Items.Add(CreateMenuItem("Delete repeated word", () => DeleteRepeatedWord(issue, word), bold: true));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(CreateMenuItem("Ignore", () => IgnoreIssue(issue)));
+        }
+        else
+        {
+            List<string> suggestions = issue.Action == SpellingAction.Replace && issue.Replacement is { Length: > 0 } r
+                ? [r]
+                : _speller?.Suggest(word, MaxSuggestions) ?? [];
+            foreach (string suggestion in suggestions)
+                menu.Items.Add(CreateMenuItem(suggestion, () => ReplaceIssue(issue, word, suggestion), bold: true));
+            if (suggestions.Count == 0)
+                menu.Items.Add(new System.Windows.Controls.MenuItem { Header = "(no spelling suggestions)", IsEnabled = false });
+            menu.Items.Add(new Separator());
+            menu.Items.Add(CreateMenuItem("Ignore All", () => IgnoreWord(word)));
+        }
+        menu.Items.Add(new Separator());
+        AddClipboardItems(menu);
+        return menu;
+    }
+
+    private static System.Windows.Controls.MenuItem CreateMenuItem(string text, Action onClick, bool bold = false)
+    {
+        // Header as a TextBlock keeps underscores in words literal instead of access keys.
+        var item = new System.Windows.Controls.MenuItem
+        {
+            Header = new TextBlock { Text = text },
+            FontWeight = bold ? FontWeights.Bold : FontWeights.Normal
+        };
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    private void AddClipboardItems(System.Windows.Controls.ContextMenu menu)
+    {
         foreach (var (command, gesture) in new[]
         {
             (ApplicationCommands.Cut, "Ctrl+X"), (ApplicationCommands.Copy, "Ctrl+C"), (ApplicationCommands.Paste, "Ctrl+V")
         })
             menu.Items.Add(new System.Windows.Controls.MenuItem { Command = command, CommandTarget = _editor, InputGestureText = gesture });
-        return menu;
+    }
+
+    private bool IssueStillMatches(SpellingIssue issue, string word) =>
+        issue.End <= _editor.Text.Length && string.CompareOrdinal(_editor.Text, issue.Start, word, 0, word.Length) == 0 &&
+        issue.Length == word.Length;
+
+    private void ReplaceIssue(SpellingIssue issue, string word, string replacement)
+    {
+        if (!IssueStillMatches(issue, word)) return;
+        _editor.Select(issue.Start, issue.Length);
+        _editor.SelectedText = replacement;
+        _editor.Select(issue.Start + replacement.Length, 0);
+    }
+
+    // The checker marks only the second of two repeated words; the space before it goes too.
+    private void DeleteRepeatedWord(SpellingIssue issue, string word)
+    {
+        if (!IssueStillMatches(issue, word)) return;
+        string text = _editor.Text;
+        int start = issue.Start;
+        while (start > 0 && text[start - 1] is ' ' or '\t') start--;
+        _editor.Select(start, issue.End - start);
+        _editor.SelectedText = string.Empty;
+    }
+
+    private void IgnoreIssue(SpellingIssue issue)
+    {
+        if (_spellingIssues.Remove(issue)) _background.InvalidateVisual();
+    }
+
+    private void IgnoreWord(string word)
+    {
+        _ignoredWords.Add(word);
+        string text = _editor.Text;
+        int removed = _spellingIssues.RemoveAll(i => i.Action != SpellingAction.Delete &&
+            i.Length == word.Length && string.CompareOrdinal(text, i.Start, word, 0, word.Length) == 0);
+        if (removed > 0) _background.InvalidateVisual();
+    }
+
+    private SpellingIssue? FindSpellingIssue(int index)
+    {
+        if (!_spellCheckEnabled || index < 0) return null;
+        int i = FirstIssueEndingAfter(index);
+        return i < _spellingIssues.Count && _spellingIssues[i].Start <= index ? _spellingIssues[i] : null;
+    }
+
+    private int FirstIssueEndingAfter(int index)
+    {
+        int low = 0, high = _spellingIssues.Count;
+        while (low < high)
+        {
+            int mid = (low + high) >>> 1;
+            if (_spellingIssues[mid].End > index) high = mid;
+            else low = mid + 1;
+        }
+        return low;
+    }
+
+    private void RecheckSpelling()
+    {
+        _spellingIssues.Clear();
+        if (_spellCheckEnabled && _speller is not null)
+            CheckRange(_editor.Text, 0, _editor.Text.Length, 0, _editor.Text.Length);
+        _background.InvalidateVisual();
+    }
+
+    // Keeps issues in step with an edit: those outside it shift, then only the words around the
+    // edit are checked again, so each keystroke checks a few words rather than the whole text.
+    private void UpdateSpelling(ICollection<TextChange> changes)
+    {
+        if (!_spellCheckEnabled || _speller is null || changes.Count == 0) return;
+        int dirtyStart = int.MaxValue, dirtyEnd = -1;
+        foreach (TextChange change in changes)
+        {
+            int start = change.Offset, removedEnd = start + change.RemovedLength;
+            int delta = change.AddedLength - change.RemovedLength;
+            for (int i = _spellingIssues.Count - 1; i >= 0; i--)
+            {
+                SpellingIssue issue = _spellingIssues[i];
+                if (issue.Start >= removedEnd) _spellingIssues[i] = issue with { Start = issue.Start + delta };
+                else if (issue.End > start) _spellingIssues.RemoveAt(i);
+            }
+            if (dirtyEnd >= 0)
+            {
+                dirtyStart = dirtyStart < start ? dirtyStart : dirtyStart >= removedEnd ? dirtyStart + delta : start;
+                dirtyEnd = dirtyEnd < start ? dirtyEnd : dirtyEnd >= removedEnd ? dirtyEnd + delta : start;
+            }
+            dirtyStart = Math.Min(dirtyStart, start);
+            dirtyEnd = Math.Max(dirtyEnd, start + change.AddedLength);
+        }
+
+        string text = _editor.Text;
+        dirtyStart = Math.Clamp(dirtyStart, 0, text.Length);
+        dirtyEnd = Math.Clamp(dirtyEnd, dirtyStart, text.Length);
+        // The checker's tokens can join words with punctuation ("end.Start"), so the edit is widened
+        // to whitespace. One token either side lets it spot a word repeated across the edit; the
+        // token after is replaced too, because whether it repeats the edited word may change.
+        int editStart = TokenStart(text, dirtyStart), editEnd = TokenEnd(text, dirtyEnd);
+        int checkStart = TokenStart(text, SkipSpaceBack(text, editStart));
+        int checkEnd = TokenEnd(text, SkipSpaceForward(text, editEnd));
+        _spellingIssues.RemoveAll(i => i.Start < checkEnd && i.End > editStart);
+        CheckRange(text, checkStart, checkEnd, editStart, checkEnd);
+    }
+
+    // Checks text[checkStart..checkEnd) and keeps the issues overlapping [keepStart..keepEnd).
+    private void CheckRange(string text, int checkStart, int checkEnd, int keepStart, int keepEnd)
+    {
+        var found = new List<SpellingIssue>();
+        _speller!.Check(text, checkStart, checkEnd, found);
+        found.RemoveAll(i => i.Start >= keepEnd || i.End <= keepStart || i.End > text.Length ||
+            (i.Action != SpellingAction.Delete && _ignoredWords.Contains(text.Substring(i.Start, i.Length))));
+        if (found.Count == 0) return;
+        int at = FirstIssueEndingAfter(found[0].Start);
+        _spellingIssues.InsertRange(at, found);
+    }
+
+    private static int TokenStart(string text, int index)
+    {
+        while (index > 0 && !char.IsWhiteSpace(text[index - 1])) index--;
+        return index;
+    }
+
+    private static int TokenEnd(string text, int index)
+    {
+        while (index < text.Length && !char.IsWhiteSpace(text[index])) index++;
+        return index;
+    }
+
+    private static int SkipSpaceBack(string text, int index)
+    {
+        while (index > 0 && char.IsWhiteSpace(text[index - 1])) index--;
+        return index;
+    }
+
+    private static int SkipSpaceForward(string text, int index)
+    {
+        while (index < text.Length && char.IsWhiteSpace(text[index])) index++;
+        return index;
     }
 
     private static string NormalizeLineEndings(string text) =>
@@ -347,6 +536,7 @@ internal sealed class PreviewEditor : Forms.UserControl
     private void EditorTextChanged(object sender, TextChangedEventArgs e)
     {
         RebuildLogicalLines();
+        UpdateSpelling(e.Changes);
         if (_showLineNumbers) UpdateGutterWidth();
         // The textbox hasn't laid out the new text yet, so redraw once its layout completes.
         _background.InvalidateAfterLayout();
@@ -414,6 +604,10 @@ internal sealed class PreviewEditor : Forms.UserControl
     {
         CultureInfo language = _inputLanguages.CurrentInputLanguage;
         _editor.Language = XmlLanguage.GetLanguage(language.IetfLanguageTag);
+        var speller = WindowsSpellChecker.ForLanguage(language.IetfLanguageTag);
+        if (speller == _speller) return;
+        _speller = speller;
+        RecheckSpelling();
     }
 
     private void SystemParametersChanged(object? sender, PropertyChangedEventArgs e)
@@ -650,7 +844,7 @@ internal sealed class PreviewEditor : Forms.UserControl
                 double x = Math.Round(gutter - DividerGap) + 0.5;
                 dc.DrawLine(_dividerPen, new System.Windows.Point(x, 0), new System.Windows.Point(x, RenderSize.Height));
             }
-            bool spelling = editor.SpellCheck.IsEnabled;
+            bool spelling = owner._spellCheckEnabled;
             if ((!owner._showStripes && !owner._showLineNumbers && !spelling) ||
                 RenderSize.Width <= 0 || RenderSize.Height <= 0) return;
 
@@ -703,10 +897,22 @@ internal sealed class PreviewEditor : Forms.UserControl
                     if ((line & 1) != 0)
                         dc.DrawRectangle(_stripeBrush, null, new Rect(gutter, bottom, RenderSize.Width - gutter, height));
             }
-            if (spelling && !layoutPending) DrawUncheckedWordMarks(dc, first, last);
+            if (spelling && !layoutPending)
+            {
+                DrawSpellingMarks(dc, first, last);
+                DrawUncheckedWordMarks(dc, first, last);
+            }
         }
 
         private Pen _uncheckedPen = CreateUncheckedPen(Brushes.Gray);
+        private static readonly Pen SquigglePen = CreateSquigglePen();
+
+        private static Pen CreateSquigglePen()
+        {
+            var pen = new Pen(Brushes.Red, 1) { LineJoin = PenLineJoin.Round };
+            pen.Freeze();
+            return pen;
+        }
 
         private static Pen CreateUncheckedPen(Brush brush)
         {
@@ -715,13 +921,27 @@ internal sealed class PreviewEditor : Forms.UserControl
             return pen;
         }
 
-        private void DrawUncheckedWordMarks(DrawingContext dc, int firstLine, int lastLine)
+        private (int From, int To) VisibleRange(string text, int firstLine, int lastLine)
         {
-            string text = editor.Text;
             int from = editor.GetCharacterIndexFromLineIndex(firstLine);
             int to = editor.GetCharacterIndexFromLineIndex(lastLine) + editor.GetLineLength(lastLine);
             from = Math.Clamp(from, 0, text.Length);
-            to = Math.Clamp(to, from, text.Length);
+            return (from, Math.Clamp(to, from, text.Length));
+        }
+
+        private void DrawSpellingMarks(DrawingContext dc, int firstLine, int lastLine)
+        {
+            var issues = owner._spellingIssues;
+            if (issues.Count == 0) return;
+            var (from, to) = VisibleRange(editor.Text, firstLine, lastLine);
+            for (int i = owner.FirstIssueEndingAfter(from); i < issues.Count && issues[i].Start < to; i++)
+                DrawUnderlineRuns(dc, Math.Max(issues[i].Start, from), Math.Min(issues[i].End, to), wavy: true);
+        }
+
+        private void DrawUncheckedWordMarks(DrawingContext dc, int firstLine, int lastLine)
+        {
+            string text = editor.Text;
+            var (from, to) = VisibleRange(text, firstLine, lastLine);
             // Include boundary words for length checks without drawing their off-screen rows.
             int scanFrom = from, scanTo = to;
             while (scanFrom > 0 && IsWordCharacter(text[scanFrom - 1])) scanFrom--;
@@ -729,11 +949,11 @@ internal sealed class PreviewEditor : Forms.UserControl
 
             for (var match = LongWordPattern.Match(text, scanFrom, scanTo - scanFrom); match.Success; match = match.NextMatch())
                 if (UncheckedWordSpan(text, match) is (int start, int length))
-                    DrawUnderlineRuns(dc, Math.Max(start, from), Math.Min(start + length, to));
+                    DrawUnderlineRuns(dc, Math.Max(start, from), Math.Min(start + length, to), wavy: false);
         }
 
-        // A long word can wrap across rows, so draw one underline per visible row it occupies.
-        private void DrawUnderlineRuns(DrawingContext dc, int start, int end)
+        // A word can wrap across rows, so draw one underline per visible row it occupies.
+        private void DrawUnderlineRuns(DrawingContext dc, int start, int end, bool wavy)
         {
             if (start >= end) return;
             int firstLine = editor.GetLineIndexFromCharacterIndex(start);
@@ -759,17 +979,39 @@ internal sealed class PreviewEditor : Forms.UserControl
                     RetryWhenLayoutReady();
                     continue;
                 }
-                DrawUnderline(dc, new Rect(left.Left, left.Top, Math.Max(0, right.Left - left.Left), left.Height));
+                DrawUnderline(dc, new Rect(left.Left, left.Top, Math.Max(0, right.Left - left.Left), left.Height), wavy);
             }
         }
 
-        private void DrawUnderline(DrawingContext dc, Rect run)
+        private void DrawUnderline(DrawingContext dc, Rect run, bool wavy)
         {
             if (run.Width <= 0 || run.Bottom < 0) return;
             // Character rects are in the textbox's coordinates, which are offset by the line-number gutter.
             run.Offset((Vector)editor.TranslatePoint(new System.Windows.Point(0, 0), this));
+            if (wavy)
+            {
+                DrawSquiggle(dc, run);
+                return;
+            }
             double y = Math.Round(run.Bottom - 1) + 0.5;
             dc.DrawLine(_uncheckedPen, new System.Windows.Point(run.Left, y), new System.Windows.Point(run.Right, y));
+        }
+
+        private const double SquiggleStep = 2;
+
+        private static void DrawSquiggle(DrawingContext dc, Rect run)
+        {
+            double low = Math.Round(run.Bottom - 1) + 0.5, high = low - SquiggleStep;
+            var geometry = new StreamGeometry();
+            using (StreamGeometryContext context = geometry.Open())
+            {
+                context.BeginFigure(new System.Windows.Point(run.Left, low), isFilled: false, isClosed: false);
+                bool up = true;
+                for (double x = run.Left + SquiggleStep; x < run.Right + SquiggleStep; x += SquiggleStep, up = !up)
+                    context.LineTo(new System.Windows.Point(Math.Min(x, run.Right), up ? high : low), isStroked: true, isSmoothJoin: true);
+            }
+            geometry.Freeze();
+            dc.DrawGeometry(null, SquigglePen, geometry);
         }
     }
 }

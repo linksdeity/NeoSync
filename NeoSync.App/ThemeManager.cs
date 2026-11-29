@@ -102,6 +102,9 @@ internal static class ThemeManager
                 if (button is CheckBox)
                     button.FlatAppearance.CheckedBackColor = palette.ButtonHilight;
                 break;
+            case FileListView view:
+                view.ApplyTheme(theme);
+                return; // FileList themes its buttons per file.
             case FileList files:
                 files.ApplyTheme(theme);
                 return; // FileList themes its buttons per file.
@@ -140,6 +143,9 @@ internal static class ThemeManager
                 button.UseVisualStyleBackColor = true;
                 button.ForeColor = SystemColors.ControlText;
                 break;
+            case FileListView view:
+                view.ApplyTheme(theme);
+                return; // FileList themes its buttons per file.
             case FileList files:
                 files.ApplyTheme(theme);
                 return; // FileList themes its buttons per file.

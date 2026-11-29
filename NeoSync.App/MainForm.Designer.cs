@@ -7,11 +7,11 @@ partial class MainForm
     private System.ComponentModel.IContainer components = null!;
 
     private Button               btnAdvanced   = null!;
-    private ToolStripMenuItem     mnuShowSystem = null!;
     private ToolStripMenuItem     mnuCopyDiagnostics = null!;
     private ToolStripMenuItem     mnuDiagLogging = null!;
     private ContextMenuStrip     menuAdvanced  = null!;
     private FileList             fileList      = null!;
+    private FileListView         fileListView  = null!;
     private Button               btnConnect    = null!;
     private Button               btnDownload   = null!;
     private Button               btnUpload     = null!;
@@ -46,7 +46,6 @@ partial class MainForm
         SuspendLayout();
 
         Text          = BaseTitle;
-        MinimumSize   = new Size(700, 620);
         Size          = new Size(760, 860);
         StartPosition = FormStartPosition.CenterScreen;
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -69,7 +68,7 @@ partial class MainForm
 
         // Always visible now - doubles as the busy indicator, so there's always something
         // useful to show (usage percent, a busy marquee, or just the empty track when idle).
-        pnlUsageBar = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
+        pnlUsageBar = new UsageBarPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
         pnlUsageBar.Paint += pnlUsageBar_Paint;
 
         var btnPad = new Padding(0, 0, 6, 0);
@@ -93,11 +92,6 @@ partial class MainForm
             Margin   = new Padding(0, 0, 6, 0)
         };
         menuAdvanced = new ContextMenuStrip(components);
-        // Disabled for now: non-AlphaWord applets have no real functionality here yet
-        // (no preview, no Quick Sync support) -- re-enable once that's built out.
-        mnuShowSystem = new ToolStripMenuItem("Show all applets") { CheckOnClick = true, Enabled = false };
-        mnuShowSystem.CheckedChanged += (_, _) => { if (_applets.Count > 0) PopulateFileList(_applets); };
-        menuAdvanced.Items.Add(mnuShowSystem);
         mnuVirtualNeo = new ToolStripMenuItem("Connect to Virtual Neo")
         {
             ToolTipText = "Edit files stored on this PC as if a Neo were plugged in and connected"
@@ -155,12 +149,12 @@ partial class MainForm
         // inherited from the Form -- copying it before this point captures a stale value.
         btnQuickSync.Height = btnConnect.Height;
 
-        fileList = new FileList(fileIndex => _fileThemes.Get(FileThemeKey(fileIndex)))
+        fileList = new FileList(fileIndex => _fileThemes.Get(FileSettingsKey(fileIndex)))
         {
-            Dock = DockStyle.Fill,
             Font = new Font("Segoe UI", 9f),
             AccessibleName = "Files"
         };
+        fileListView = new FileListView(fileList) { Dock = DockStyle.Fill };
 
         tableLayout = new TableLayoutPanel
         {
@@ -175,7 +169,7 @@ partial class MainForm
         tableLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         tableLayout.Controls.Add(pnlButtons,  0, 0);
         tableLayout.Controls.Add(pnlUsageBar, 0, 1);
-        tableLayout.Controls.Add(fileList,    0, 2);
+        tableLayout.Controls.Add(fileListView, 0, 2);
 
         btnConnect.Click    += btnConnect_Click;
         btnDownload.Click   += btnDownload_Click;
@@ -189,8 +183,12 @@ partial class MainForm
         fileList.InfoRequested += fileList_InfoRequested;
         fileList.OpenRequested += fileList_OpenRequested;
 
-        Controls.Add(statusStrip);
+        // Docking runs in reverse add order: the status bar must claim its strip before the
+        // filled table, or the table extends underneath it and hides the list's bottom edge.
         Controls.Add(tableLayout);
+        Controls.Add(statusStrip);
+        pnlButtons.Layout += (_, _) => QueueMinimumSizeUpdate();
+        fileList.FontChanged += (_, _) => QueueMinimumSizeUpdate();
 
         ResumeLayout(false);
         PerformLayout();

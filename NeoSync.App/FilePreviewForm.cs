@@ -21,6 +21,7 @@ internal sealed class FilePreviewForm : Form
 
     /// <summary>Raised when the user picks a theme for this file in the editor.</summary>
     public event Action<AppTheme>? ThemePicked;
+    public event Action<FileEditorOptions>? EditorOptionsChanged;
     private bool _suppressTextChanged;
     private bool _hasStatusMessage;
     private bool _statusIsWarning;
@@ -31,8 +32,11 @@ internal sealed class FilePreviewForm : Form
 
     public FilePreviewForm(string fileName, string text, AppTheme appTheme, Point ownerLocation,
         uint? fileSizeLimitBytes, Action<string> onDownload,
-        Action<string, Action<bool, uint?>> onSave)
+        Action<string, Action<bool, uint?>> onSave, FileEditorOptions? editorOptions = null)
     {
+        editorOptions ??= new FileEditorOptions();
+        if (!editorOptions.IsValid) throw new ArgumentOutOfRangeException(nameof(editorOptions));
+        _fontSize = editorOptions.FontSize;
         _appTheme = appTheme;
         _fileSizeLimitBytes = fileSizeLimitBytes;
         _onSave = onSave;
@@ -57,6 +61,9 @@ internal sealed class FilePreviewForm : Form
         {
             Dock = DockStyle.Fill,
             EditorFontSizePoints = _fontSize,
+            SpellCheckEnabled = editorOptions.SpellCheck,
+            ShowLineNumbers = editorOptions.Lines,
+            ShowStripes = editorOptions.Stripes,
             DocumentText = normalizedText
         };
         _editor.DocumentTextChanged += TxtBody_TextChanged;
@@ -82,12 +89,14 @@ internal sealed class FilePreviewForm : Form
         // Advanced dropdown and the slide-toggle control, where they mean something else entirely.
         var btnFontUp = new Button
         {
-            Text = "A+", AutoSize = false, Size = new Size(42, 34), TextAlign = ContentAlignment.MiddleCenter,
+            Text = "A+", AutoSize = false, Size = new Size(52, 34), Padding = Padding.Empty,
+            TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, 0, 2, 0)
         };
         var btnFontDown = new Button
         {
-            Text = "A-", AutoSize = false, Size = new Size(42, 34), TextAlign = ContentAlignment.MiddleCenter,
+            Text = "A-", AutoSize = false, Size = new Size(52, 34), Padding = Padding.Empty,
+            TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font("Segoe UI", 8f), Margin = new Padding(0, 0, 16, 0)
         };
         btnFontUp.Click   += (_, _) => ChangeFontSize(+1);
@@ -120,14 +129,18 @@ internal sealed class FilePreviewForm : Form
                 Checked = initialState, AccessibleName = description
             };
             tip.SetToolTip(button, description);
-            button.CheckedChanged += (_, _) => onChanged(button.Checked);
+            button.CheckedChanged += (_, _) =>
+            {
+                onChanged(button.Checked);
+                NotifyEditorOptionsChanged();
+            };
             return button;
         }
 
         pnlToolbar.Controls.AddRange([
-            CreateOption("Spelling", true, "Toggle spell checking", value => _editor.SpellCheckEnabled = value),
-            CreateOption("Lines", false, "Toggle line numbers", value => _editor.ShowLineNumbers = value),
-            CreateOption("Stripes", false, "Toggle zebra striping", value => _editor.ShowStripes = value)
+            CreateOption("Spelling", editorOptions.SpellCheck, "Toggle spell checking", value => _editor.SpellCheckEnabled = value),
+            CreateOption("Lines", editorOptions.Lines, "Toggle line numbers", value => _editor.ShowLineNumbers = value),
+            CreateOption("Stripes", editorOptions.Stripes, "Toggle zebra striping", value => _editor.ShowStripes = value)
         ]);
 
         var pnlPalette = new FlowLayoutPanel
@@ -348,9 +361,15 @@ internal sealed class FilePreviewForm : Form
 
     private void ChangeFontSize(int delta)
     {
-        _fontSize = Math.Clamp(_fontSize + delta, 7f, 28f);
+        float size = Math.Clamp(_fontSize + delta, FileEditorOptions.MinimumFontSize, FileEditorOptions.MaximumFontSize);
+        if (size == _fontSize) return;
+        _fontSize = size;
         _editor.EditorFontSizePoints = _fontSize;
+        NotifyEditorOptionsChanged();
     }
+
+    private void NotifyEditorOptionsChanged() => EditorOptionsChanged?.Invoke(new FileEditorOptions(
+        _fontSize, _editor.SpellCheckEnabled, _editor.ShowLineNumbers, _editor.ShowStripes));
 
     /// <summary>Called by the main window when the file's theme, or the main theme it follows, changes.</summary>
     public void ApplyTheme(AppTheme theme)
